@@ -45,6 +45,26 @@
 #include "../amx/osdefs.h"
 #include "../amx/amx.h"
 
+#if defined PC_TIMING
+enum pc_profile_stage {
+  PC_STAGE_init, PC_STAGE_read, PC_STAGE_preprocess, PC_STAGE_lex,
+  PC_STAGE_parse, PC_STAGE_symbols, PC_STAGE_graph, PC_STAGE_stack,
+  PC_STAGE_generate, PC_STAGE_peephole, PC_STAGE_assemble, PC_STAGE_amx,
+  PC_STAGE_write, PC_STAGE_COUNT
+};
+double pc_profile_clock(void);
+void pc_profile_record(enum pc_profile_stage stage,double start,uint64_t items);
+#define PC_PROFILE_BEGIN(stage) double pc_profile_start_##stage=pc_profile_clock()
+#define PC_PROFILE_END(stage,items) pc_profile_record(PC_STAGE_##stage,pc_profile_start_##stage,(items))
+#define PC_PROFILE_COUNTER(name) uint64_t name=0
+#define PC_PROFILE_INCREMENT(name) (++(name))
+#else
+#define PC_PROFILE_BEGIN(stage) ((void)0)
+#define PC_PROFILE_END(stage,items) ((void)0)
+#define PC_PROFILE_COUNTER(name) ((void)0)
+#define PC_PROFILE_INCREMENT(name) ((void)0)
+#endif
+
 #if defined _MSC_VER
   #define SC_FASTCALL __fastcall
 #elif defined __GNUC__ && (defined __i386__ || defined __x86_64__ || defined __amd64__)
@@ -162,8 +182,15 @@ typedef struct s_symbol {
   int fnumber;          /* static global variables: file number in which the declaration is visible */
   int lnumber;          /* line number (in the current source file) for the declaration */
   struct s_symbol **refer;  /* referrer list, functions that "use" this symbol */
+  struct s_symbol **refer_hash; /* optional set for repeated referrer lookups */
+  int refer_hash_capacity;
+  int refer_hash_count;
   int numrefers;        /* number of entries in the referrer list */
   char *documentation;  /* optional documentation string */
+  uint64_t ms_size;     /* stack analysis: memoized stack requirement (valid if ms_state==2) */
+  int rr_cnt;           /* reduce_referrers: number of live referrers */
+  int rr_idx;           /* reduce_referrers: index in work table */
+  char ms_state;        /* stack analysis: 0=new, 1=visiting, 2=complete */
 } symbol;
 
 

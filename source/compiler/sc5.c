@@ -129,7 +129,8 @@ static char *errmsg[] = {
 /*089*/  "state variables may not be initialized (symbol \"%s\")\n",
 /*090*/  "public functions may not return arrays (symbol \"%s\")\n",
 /*091*/  "ambiguous constant; tag override is required (symbol \"%s\")\n",
-/*092*/  "functions may not return arrays of unknown size (symbol \"%s\")\n"
+/*092*/  "functions may not return arrays of unknown size (symbol \"%s\")\n",
+/*093*/  "pragma argument exceeds %d characters\n"
 };
 
 static char *fatalmsg[] = {
@@ -193,7 +194,8 @@ static char *warnmsg[] = {
 /*236*/  "unknown parameter in substitution (incorrect #define pattern)\n",
 /*237*/  "user warning: %s\n",
 /*238*/  "meaningless combination of class specifiers (%s)\n",
-/*239*/  "literal array/string passed to a non-const parameter\n"
+/*239*/  "literal array/string passed to a non-const parameter\n",
+/*240*/  "AMX debug information exceeds format limits; symbolic information omitted\n"
 };
 
 #define NUM_WARNINGS    (sizeof warnmsg / sizeof warnmsg[0])

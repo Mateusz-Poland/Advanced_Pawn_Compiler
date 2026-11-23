@@ -247,7 +247,10 @@ static char *prefix[3]={ "error", "fatal error", "warning" };
  */
 void *pc_opensrc(char *filename)
 {
-  return fopen(filename,"r");
+  FILE *fp=fopen(filename,"r");
+  if (fp!=NULL)
+    setvbuf(fp,NULL,_IOFBF,64*1024);
+  return fp;
 }
 
 /* pc_createsrc()
@@ -329,7 +332,11 @@ void pc_resetsrc(void *handle,void *position)
  */
 char *pc_readsrc(void *handle,unsigned char *target,int maxchars)
 {
-  return fgets((char*)target,maxchars,(FILE*)handle);
+  char *result;
+  PC_PROFILE_BEGIN(read);
+  result=fgets((char*)target,maxchars,(FILE*)handle);
+  PC_PROFILE_END(read,result!=NULL ? strlen(result) : 0);
+  return result;
 }
 
 /* pc_writesrc()
@@ -419,7 +426,8 @@ void *pc_openbin(char *filename)
   FILE *fbin;
 
   fbin=fopen(filename,"wb");
-  setvbuf(fbin,NULL,_IOFBF,1UL<<20);
+  if (fbin!=NULL)
+    setvbuf(fbin,NULL,_IOFBF,1UL<<20);
   return fbin;
 }
 
@@ -436,13 +444,19 @@ void pc_closebin(void *handle,int deletefile)
  */
 void pc_resetbin(void *handle,long offset)
 {
-  fflush((FILE*)handle);
-  fseek((FILE*)handle,offset,SEEK_SET);
+  PC_PROFILE_BEGIN(write);
+  if (fflush((FILE*)handle)!=0 || fseek((FILE*)handle,offset,SEEK_SET)!=0)
+    error(101,binfname);
+  PC_PROFILE_END(write,0);
 }
 
 int pc_writebin(void *handle,void *buffer,int size)
 {
-  return (int)fwrite(buffer,1,size,(FILE*)handle) == size;
+  size_t written;
+  PC_PROFILE_BEGIN(write);
+  written=fwrite(buffer,1,size,(FILE*)handle);
+  PC_PROFILE_END(write,written);
+  return written==(size_t)size;
 }
 
 long pc_lengthbin(void *handle)
@@ -458,6 +472,54 @@ long pc_lengthbin(void *handle)
 #if defined __cplusplus
   extern "C"
 #endif
+#if defined PC_TIMING
+static struct {
+  double seconds;
+  uint64_t calls,items;
+} profile[PC_STAGE_COUNT];
+
+double pc_profile_clock(void)
+{
+  #if defined _WIN32
+    LARGE_INTEGER counter;
+    static LARGE_INTEGER frequency;
+    if (frequency.QuadPart==0)
+      QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart/frequency.QuadPart;
+  #else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    return now.tv_sec+now.tv_nsec*1e-9;
+  #endif
+}
+
+void pc_profile_record(enum pc_profile_stage stage,double start,uint64_t items)
+{
+  profile[stage].seconds+=pc_profile_clock()-start;
+  profile[stage].calls++;
+  profile[stage].items+=items;
+}
+
+static void pc_profile_report(void)
+{
+  static const char *const names[PC_STAGE_COUNT]={
+    "initialization", "source read (bytes)", "preprocessor (lines)",
+    "lexer (token requests)", "parser (top-level iterations)",
+    "symbol handling (updates and lookups)", "call graph (symbols)",
+    "stack analysis (functions)", "code generation (staging bytes)",
+    "peephole (pattern checks)", "assembler (instructions)",
+    "AMX metadata (bytes)", "AMX write/seek (bytes written)"
+  };
+  int i;
+  fprintf(stderr,"[timing] Inclusive wall times, completed calls only\n");
+  for (i=0; i<PC_STAGE_COUNT; i++)
+    fprintf(stderr,"[timing] %-37s %10.3f ms  calls=%llu items=%llu\n",names[i],
+            1000*profile[i].seconds,(unsigned long long)profile[i].calls,
+            (unsigned long long)profile[i].items);
+}
+#endif
+
 int pc_compile(int argc, char *argv[])
 {
   int entry,i,jmpcode;
@@ -465,15 +527,19 @@ int pc_compile(int argc, char *argv[])
   char incfname[_MAX_PATH];
   char reportname[_MAX_PATH];
   char codepage[MAXCODEPAGE+1];
-  FILE *binf;
+  FILE *volatile binf;
   void *inpfmark;
   int lcl_packstr,lcl_needsemicolon,lcl_tabsize;
   #if !defined SC_LIGHT
     int hdrsize=0;
   #endif
   char *ptr;
+  PC_PROFILE_BEGIN(init);
 
   /* set global variables to their initial value */
+  #if defined PC_TIMING
+    memset(profile,0,sizeof profile);
+  #endif
   binf=NULL;
   initglobals();
   errorset(sRESET,0);
@@ -521,6 +587,7 @@ int pc_compile(int argc, char *argv[])
     if (!cp_set(codepage))      /* set codepage */
       error(108);               /* codepage mapping file not found */
   #endif
+  PC_PROFILE_END(init,1);
   /* optionally create a temporary input file that is a collection of all
    * input files
    */
@@ -700,7 +767,13 @@ int pc_compile(int argc, char *argv[])
 cleanup:
   if (inpf!=NULL) {             /* main source file is not closed, do it now */
     pc_closesrc(inpf);
+    if (inpf==inpf_org)
+      inpf_org=NULL;
     inpf=NULL;
+  }
+  if (inpf_org!=NULL) {
+    pc_closesrc(inpf_org);
+    inpf_org=NULL;
   }
   /* write the binary file (the file is already open) */
   if (!(sc_asmfile || sc_listing) && errnum==0 && jmpcode==0) {
@@ -716,12 +789,12 @@ cleanup:
     outf=NULL;
   } /* if */
   if (binf!=NULL) {
-    pc_closebin(binf,errnum!=0);
+    pc_closebin(binf,errnum!=0 || jmpcode!=0);
     binf=NULL;
   } /* if */
 
   #if !defined SC_LIGHT
-    if (errnum==0 && strlen(errfname)==0) {
+    if (errnum==0 && jmpcode==0 && strlen(errfname)==0) {
       int recursion;
       long stacksize=max_stacksize(&glbtab,&recursion);
       int flag_exceed=0;
@@ -735,24 +808,27 @@ cleanup:
       if (pc_amxram>0 && (glb_declared+pc_stksize)*sizeof(cell)>=(unsigned long)pc_amxram)
         flag_exceed=1;
       if ((sc_debug & sSYMBOLIC)!=0 || verbosity>=2 || stacksize+32>=(long)pc_stksize || flag_exceed) {
-        pc_printf("Header size:       %8ld bytes\n", (long)hdrsize);
-        pc_printf("Code size:         %8ld bytes\n", (long)code_idx);
-        pc_printf("Data size:         %8ld bytes\n", (long)glb_declared*sizeof(cell));
-        pc_printf("Stack/heap size:   %8ld bytes; ", (long)pc_stksize*sizeof(cell));
-        pc_printf("estimated max. usage");
+        pc_printf("Header size:\t%8ld bytes\n", (long)hdrsize);
+        pc_printf("Code size:\t%8ld bytes\n", (long)code_idx);
+        pc_printf("Data size:\t%8ld bytes\n", (long)glb_declared*sizeof(cell));
+        pc_printf("Stack/heap size: %8ld bytes;", (long)pc_stksize*sizeof(cell));
+        pc_printf(" estimated max. usage");
         if (recursion)
           pc_printf(": unknown, due to recursion\n");
         else if ((pc_memflags & suSLEEP_INSTR)!=0)
           pc_printf(": unknown, due to the \"sleep\" instruction\n");
         else
           pc_printf("=%ld cells (%ld bytes)\n",stacksize,stacksize*sizeof(cell));
-        pc_printf("Total requirements:%8ld bytes\n", (long)hdrsize+(long)code_idx+(long)glb_declared*sizeof(cell)+(long)pc_stksize*sizeof(cell));
+        pc_printf("Total requirements: %8ld bytes\n", (long)hdrsize+(long)code_idx+(long)glb_declared*sizeof(cell)+(long)pc_stksize*sizeof(cell));
       } /* if */
       if (flag_exceed)
         error(106,pc_amxlimit+pc_amxram); /* this causes a jump back to label "cleanup" */
     } /* if */
   #endif
 
+  #if defined PC_TIMING
+    pc_profile_report();
+  #endif
   if (inpfname!=NULL) {
     if (get_sourcefile(1)!=NULL)
       remove(inpfname);         /* the "input file" was in fact a temporary file */
@@ -1095,6 +1171,15 @@ static void parseoptions(int argc,char **argv,char *oname,char *ename,char *pnam
       case 'e':
         if (ename)
           strlcpy(ename,option_value(ptr),_MAX_PATH); /* set name of error file */
+        break;
+      case 'f':
+        /* APC extension: skip peephole optimization when compile time matters
+         * more than the size/speed of the generated AMX code. */
+        if (strcmp(ptr,"fast")==0) {
+          pc_optimize=sOPTIMIZE_NONE;
+        } else {
+          about();
+        }
         break;
 #if defined	__WIN32__ || defined _WIN32 || defined _Windows
       case 'H':
@@ -1456,7 +1541,7 @@ static void setconfig(char *root)
 
 static void setcaption(void)
 {
-  pc_printf("Pawn compiler " VERSION_STR "\t \t \tCopyright (c) 1997-2006, ITB CompuPhase\n\n");
+  pc_printf("\nAdvanced Pawn Compiler " VERSION_STR "\t\tCopyright (c) 1997-2006, ITB CompuPhase\n\n");
 }
 
 static void about(void)
@@ -1478,6 +1563,7 @@ static void about(void)
     pc_printf("             2    full debug information and dynamic checking\n");
     pc_printf("             3    same as -d2, but implies -O0\n");
     pc_printf("         -e<name> set name of error file (quiet compile)\n");
+    pc_printf("         -fast     faster compile; disables peephole optimization\n");
 #if defined	__WIN32__ || defined _WIN32 || defined _Windows
     pc_printf("         -H<hwnd> window handle to send a notification message on finish\n");
 #endif
@@ -1674,8 +1760,11 @@ static void parse(void)
   int tok,fconst,fstock,fstatic,fpublic;
   cell val;
   char *str;
+  PC_PROFILE_COUNTER(iterations);
+  PC_PROFILE_BEGIN(parse);
 
   while (freading){
+    PC_PROFILE_INCREMENT(iterations);
     /* first try whether a declaration possibly is native or public */
     tok=lex(&val,&str);  /* read in (new) token */
     switch (tok) {
@@ -1764,6 +1853,7 @@ static void parse(void)
       } /* if */
     } /* switch */
   } /* while */
+  PC_PROFILE_END(parse,iterations);
 }
 
 /*  dumplits
@@ -4665,177 +4755,220 @@ static void make_report(symbol *root,FILE *log,char *sourcefile)
  * "citron", but neither function "banana" nor "citron" are used by anyone
  * else, then, by inference, function "apple" is not used either.
  */
+typedef struct {
+  int symbol_index;
+  int refer_index;
+} referrer_edge;
+
 static void reduce_referrers(symbol *root)
 {
-  int i,restart;
-  symbol *sym,*ref;
+  /* Worklist version. The original rescanned the whole symbol table for every
+   * unreferenced function and restarted until nothing changed (quadratic).
+   * Here: build the reverse "refers to" lists once, then remove unreferenced
+   * functions one at a time, queueing symbols whose last referrer vanished.
+   * The fixed point is the same. */
+  int i,n,head,tail,*queue,*outstart,*fill;
+  referrer_edge *outlist;
+  symbol *sym,**tab;
+  PC_PROFILE_BEGIN(graph);
 
-  do {
-    restart=0;
-    for (sym=root->next; sym!=NULL; sym=sym->next) {
-      if (sym->parent!=NULL)
-        continue;                 /* hierarchical data type */
-      if (sym->ident==iFUNCTN
-          && (sym->usage & uNATIVE)==0
-          && (sym->usage & uPUBLIC)==0 && strcmp(sym->name,uMAINFUNC)!=0 && strcmp(sym->name,uENTRYFUNC)!=0
-          && count_referrers(sym)==0)
-      {
-        sym->usage&=~(uREAD | uWRITTEN);  /* erase usage bits if there is no referrer */
-        /* find all symbols that are referred by this symbol */
-        for (ref=root->next; ref!=NULL; ref=ref->next) {
-          if (ref->parent!=NULL)
-            continue;             /* hierarchical data type */
-          assert(ref->refer!=NULL);
-          for (i=0; i<ref->numrefers && ref->refer[i]!=sym; i++)
-            /* nothing */;
-          if (i<ref->numrefers) {
-            assert(ref->refer[i]==sym);
-            ref->refer[i]=NULL;
-            restart++;
-          } /* if */
-        } /* for */
-      } else if ((sym->ident==iVARIABLE || sym->ident==iARRAY)
-                 && (sym->usage & uPUBLIC)==0
-                 && sym->parent==NULL
-                 && count_referrers(sym)==0)
-      {
-        sym->usage&=~(uREAD | uWRITTEN);  /* erase usage bits if there is no referrer */
+  n=0;
+  for (sym=root->next; sym!=NULL; sym=sym->next)
+    if (sym->parent==NULL)
+      n++;
+  if (n==0) {
+    PC_PROFILE_END(graph,0);
+    return;
+  }
+  tab=(symbol**)malloc(n*sizeof(symbol*));
+  queue=(int*)malloc(n*sizeof(int));
+  outstart=(int*)calloc(n+1,sizeof(int));
+  fill=(int*)calloc(n+1,sizeof(int));
+  if (tab==NULL || queue==NULL || outstart==NULL || fill==NULL)
+    error(103);
+  n=0;
+  for (sym=root->next; sym!=NULL; sym=sym->next)
+    if (sym->parent==NULL) {
+      sym->rr_idx=n;
+      tab[n++]=sym;
+    } /* if */
+  /* count live referrers; count reverse edges (referrer -> referred symbols) */
+  for (i=0; i<n; i++) {
+    int j;
+    symbol *ref=tab[i];
+    free(ref->refer_hash);
+    ref->refer_hash=NULL;
+    ref->refer_hash_capacity=0;
+    ref->refer_hash_count=0;
+    assert(ref->refer!=NULL);
+    ref->rr_cnt=0;
+    for (j=0; j<ref->numrefers; j++) {
+      symbol *by=ref->refer[j];
+      if (by!=NULL) {
+        ref->rr_cnt++;
+        if (by->parent==NULL)
+          outstart[by->rr_idx+1]++;
       } /* if */
     } /* for */
-    /* after removing a symbol, check whether more can be removed */
-  } while (restart>0);
+  } /* for */
+  for (i=0; i<n; i++)
+    outstart[i+1]+=outstart[i];
+  outlist=(referrer_edge*)malloc((outstart[n]+1)*sizeof(*outlist));
+  if (outlist==NULL)
+    error(103);
+  for (i=0; i<n; i++) {
+    int j;
+    symbol *ref=tab[i];
+    for (j=0; j<ref->numrefers; j++) {
+      symbol *by=ref->refer[j];
+      if (by!=NULL && by->parent==NULL) {
+        referrer_edge *edge=&outlist[outstart[by->rr_idx]+fill[by->rr_idx]++];
+        edge->symbol_index=i;
+        edge->refer_index=j;
+      }
+    } /* for */
+  } /* for */
+
+  head=tail=0;
+  for (i=0; i<n; i++) {
+    sym=tab[i];
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0
+        && (sym->usage & uPUBLIC)==0 && strcmp(sym->name,uMAINFUNC)!=0 && strcmp(sym->name,uENTRYFUNC)!=0
+        && sym->rr_cnt==0)
+      queue[tail++]=i;
+  } /* for */
+  while (head<tail) {
+    int k;
+    sym=tab[queue[head++]];
+    sym->usage&=~(uREAD | uWRITTEN);
+    for (k=outstart[sym->rr_idx]; k<outstart[sym->rr_idx+1]; k++) {
+      referrer_edge *edge=&outlist[k];
+      symbol *ref=tab[edge->symbol_index];
+      if (ref->refer[edge->refer_index]==sym) {
+        ref->refer[edge->refer_index]=NULL;
+        ref->rr_cnt--;
+        if (ref->rr_cnt==0 && ref->ident==iFUNCTN && (ref->usage & uNATIVE)==0
+            && (ref->usage & uPUBLIC)==0 && strcmp(ref->name,uMAINFUNC)!=0 && strcmp(ref->name,uENTRYFUNC)!=0)
+          queue[tail++]=ref->rr_idx;
+      } /* if */
+    } /* for */
+  } /* while */
+  /* variables without referrers */
+  for (i=0; i<n; i++) {
+    sym=tab[i];
+    if ((sym->ident==iVARIABLE || sym->ident==iARRAY) && (sym->usage & uPUBLIC)==0 && sym->rr_cnt==0)
+      sym->usage&=~(uREAD | uWRITTEN);
+  } /* for */
+  free(tab); free(queue); free(outstart); free(fill); free(outlist);
+  PC_PROFILE_END(graph,n);
 }
 
 #if !defined SC_LIGHT
-static long max_stacksize_recurse(symbol **sourcesym,symbol *sym,symbol **rsourcesym,long basesize,int *pubfuncparams,int *recursion)
-{
-  long size,maxsize;
-  int i,stkpos;
-
-  assert(sourcesym!=NULL);
-  assert(sym!=NULL);
-  assert(sym->ident==iFUNCTN);
-  assert((sym->usage & uNATIVE)==0);
-  assert(recursion!=NULL);
-
-  maxsize=sym->x.stacksize;
-  for (i=0; i<sym->numrefers; i++) {
-    if (sym->refer[i]!=NULL) {
-      assert(sym->refer[i]->ident==iFUNCTN);
-      assert((sym->refer[i]->usage & uNATIVE)==0); /* a native function cannot refer to a user-function */
-      *(rsourcesym)=sym;
-      *(rsourcesym+1)=NULL;
-      for (stkpos=0; sourcesym[stkpos]!=NULL; stkpos++) {
-        if (sym->refer[i]==sourcesym[stkpos]) {   /* recursion detection */
-          *recursion=1;
-          goto break_recursion;         /* recursion was detected, quit loop */
-        } /* if */
-      } /* for */
-      /* add this symbol to the stack */
-      sourcesym[stkpos]=sym;
-      sourcesym[stkpos+1]=NULL;
-      /* check size of callee */
-      size=max_stacksize_recurse(sourcesym,sym->refer[i],rsourcesym+1,sym->x.stacksize,pubfuncparams,recursion);
-      if (maxsize<size)
-        maxsize=size;
-      /* remove this symbol from the stack */
-      sourcesym[stkpos]=NULL;
-    } /* if */
-  } /* for */
-  break_recursion:
-
-  if ((sym->usage & uPUBLIC)!=0) {
-    /* Find out how many parameters a public function has, then see if this
-     * is bigger than some maximum
-     */
-    arginfo *arg=sym->dim.arglist;
-    int count=0;
-    assert(arg!=0);
-    while (arg->ident!=0) {
-      count++;
-      arg++;
-    } /* while */
-    assert(pubfuncparams!=0);
-    if (count>*pubfuncparams)
-      *pubfuncparams=count;
-  } /* if */
-
-  return maxsize+basesize;
-}
+typedef struct {
+  symbol *function;
+  int next_referrer;
+  uint64_t max_referrer_stack;
+} stack_analysis_frame;
 
 static long max_stacksize(symbol *root,int *recursion)
 {
-  /* Loop over all non-native functions. For each function, loop
-   * over all of its referrers, accumulating the stack requirements.
-   * Detect (indirect) recursion with a "mark-and-sweep" algorithm.
-   * I (mis-)use the "compound" field of the symbol structure for
-   * the marker, as this field is unused for functions.
-   *
-   * Note that the stack is shared with the heap. A host application
-   * may "eat" cells from the heap as well, through amx_Allot(). The
-   * stack requirements are thus only an estimate.
-   */
-  long size,maxsize;
-  int maxparams,numfunctions;
   symbol *sym;
-  symbol **symstack,**rsymstack;
+  size_t depth,numfunctions=0;
+  int maxparams=0;
+  uint64_t maxsize=0;
+  stack_analysis_frame *frames;
+  PC_PROFILE_BEGIN(stack);
 
-  assert(root!=NULL);
-  assert(recursion!=NULL);
-  /* count number of functions (for allocating the stack for recursion detection) */
-  numfunctions=0;
+  *recursion=0;
   for (sym=root->next; sym!=NULL; sym=sym->next) {
-    if (sym->ident==iFUNCTN) {
-      assert(sym->compound==0);
-      if ((sym->usage & uNATIVE)==0)
-        numfunctions++;
-    } /* if */
-  } /* if */
-  /* allocate function symbol stack */
-  symstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
-  rsymstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
-  if (symstack==NULL || rsymstack==NULL)
-    error(103);         /* insufficient memory (fatal error) */
-  memset(symstack,0,(numfunctions+1)*sizeof(symbol*));
-  memset(rsymstack,0,(numfunctions+1)*sizeof(symbol*));
-
-  maxsize=0;
-  maxparams=0;
-  *recursion=0;         /* assume no recursion */
-  for (sym=root->next; sym!=NULL; sym=sym->next) {
-    int recursion_detected;
-    /* drop out if this is not a user-implemented function */
-    if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0)
-      continue;
-    /* accumulate stack size for this symbol */
-    symstack[0]=sym;
-    assert(symstack[1]==NULL);
-    recursion_detected=0;
-    size=max_stacksize_recurse(symstack,sym,rsymstack,0L,&maxparams,&recursion_detected);
-    if (recursion_detected && pc_recursion) {
-      if (rsymstack[1]==NULL) {
-        pc_printf("recursion detected: function %s directly calls itself\n", sym->name);
-      } else {
-        int i;
-        pc_printf("recursion detected: function %s indirectly calls itself:\n", sym->name);
-        pc_printf("%s ", sym->name);
-        for (i=1; rsymstack[i]!=NULL; i++) {
-          pc_printf("<- %s ", rsymstack[i]->name);
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0) {
+      numfunctions++;
+      sym->ms_state=0;
+      if ((sym->usage & uPUBLIC)!=0) {
+        const arginfo *arg=sym->dim.arglist;
+        int params=0;
+        while (arg->ident!=0) {
+          params++;
+          arg++;
         }
-        pc_printf("<- %s\n", sym->name);
+        if (maxparams<params)
+          maxparams=params;
       }
-      *recursion=recursion_detected;
     }
-    assert(size>=0);
-    if (maxsize<size)
-      maxsize=size;
-  } /* for */
+  }
+  if (numfunctions==0) {
+    PC_PROFILE_END(stack,0);
+    return 2;
+  }
+  if (numfunctions>(size_t)-1/sizeof(*frames))
+    error(105);
+  frames=(stack_analysis_frame *)malloc(numfunctions*sizeof(*frames));
+  if (frames==NULL)
+    error(103);
 
-  free((void*)symstack);
-  free((void*)rsymstack);
-  maxsize++;                  /* +1 because a zero cell is always pushed on top
-                               * of the stack to catch stack overwrites */
-  return maxsize+(maxparams+1);/* +1 because # of parameters is always pushed on entry */
+  /* Walk the reverse call graph. A visiting referrer is on the current
+   * path, so that edge closes a cycle. All other edges reuse completed
+   * results. The heap-backed frames also support very deep call chains. */
+  for (sym=root->next; sym!=NULL; sym=sym->next) {
+    symbol *next;
+    if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0 || sym->ms_state!=0)
+      continue;
+    depth=0;
+    next=sym;
+    do {
+      stack_analysis_frame *frame;
+      if (next!=NULL) {
+        next->ms_state=1;
+        frame=&frames[depth++];
+        frame->function=next;
+        frame->next_referrer=0;
+        frame->max_referrer_stack=0;
+      }
+      frame=&frames[depth-1];
+      next=NULL;
+      if (frame->next_referrer<frame->function->numrefers) {
+        symbol *by=frame->function->refer[frame->next_referrer++];
+        if (by==NULL)
+          continue;
+        if (by->ms_state==0) {
+          next=by;
+        } else if (by->ms_state==1) {
+          *recursion=1;
+          if (pc_recursion) {
+            if (by==frame->function) {
+              pc_printf("recursion detected: function %s directly calls itself\n",by->name);
+            } else {
+              size_t i=depth;
+              pc_printf("recursion detected: function %s indirectly calls itself:\n",by->name);
+              do {
+                pc_printf("%s <- ",frames[--i].function->name);
+              } while (frames[i].function!=by);
+              pc_printf("%s\n",frame->function->name);
+            }
+          }
+        } else if (frame->max_referrer_stack<by->ms_size) {
+          frame->max_referrer_stack=by->ms_size;
+        }
+      } else {
+        uint64_t size=frame->max_referrer_stack+frame->function->x.stacksize;
+        frame->function->ms_size=size;
+        frame->function->ms_state=2;
+        depth--;
+        if (maxsize<size)
+          maxsize=size;
+        if (depth>0 && frames[depth-1].max_referrer_stack<size)
+          frames[depth-1].max_referrer_stack=size;
+      }
+    } while (depth>0);
+  }
+  free(frames);
+  PC_PROFILE_END(stack,numfunctions);
+
+  /* Account for the parameter count and the zero cell guarding the stack. */
+  maxsize+=maxparams+2;
+  if (maxsize>(uint64_t)LONG_MAX/sizeof(cell)-32)
+    return (long)(LONG_MAX/sizeof(cell)-32);
+  return (long)maxsize;
 }
 #endif
 

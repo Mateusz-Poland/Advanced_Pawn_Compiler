@@ -1370,6 +1370,7 @@ static int filewrite(char *str)
 SC_FUNC void stgwrite(const char *st)
 {
   int len;
+  PC_PROFILE_BEGIN(generate);
   int st_len=strlen(st);
 
   if (staging) {
@@ -1392,6 +1393,7 @@ SC_FUNC void stgwrite(const char *st)
       stglen=0;
     } /* if */
   } /* if */
+  PC_PROFILE_END(generate,st_len);
 }
 
 /*  stgout
@@ -1757,31 +1759,135 @@ static void strreplace(char *dest,char *replace,int sub_length,int repl_length,i
  *  The longest sequences should probably be checked first.
  */
 
+/* Opcode index for the peephole optimizer.
+ *
+ * The original code tried every sequence of the table at every line of the
+ * staging buffer (~160 matchsequence() calls per line). Every pattern starts
+ * with a fixed opcode (e.g. "load.s.pri"), so a line can only match patterns
+ * with the same first token. The index maps a hash of that token to the list
+ * of candidate sequences, in ascending table order, so the first match found
+ * is the same one the linear search would have found. Patterns that do not
+ * start with a plain token are "wild" and are candidates for every line.
+ */
+#define OPTIDX_BUCKETS  256
+static short *optidx[OPTIDX_BUCKETS];
+static int optidx_sep=0;        /* index of the first empty separator entry */
+static int optidx_ready=0;
+
+static unsigned optidx_hash(const char *tok,int len)
+{
+  unsigned h=5381;
+  while (len-->0)
+    h=h*33u+(unsigned)tolower((unsigned char)*tok++);
+  return h & (OPTIDX_BUCKETS-1);
+}
+
+/* length of the pattern's first token; -1 if the pattern is "wild" */
+static int optidx_patkey(const char *pat)
+{
+  int len=0;
+  if (*pat=='\0')
+    return -1;
+  while (pat[len]!='\0' && pat[len]!=' ' && pat[len]!='!' && pat[len]!='%' && pat[len]!='-' && pat[len]!='\t')
+    len++;
+  if (len==0 || (pat[len]!=' ' && pat[len]!='!'))
+    return -1;
+  return len;
+}
+
+static void optidx_build(void)
+{
+  int seq,b,count[OPTIDX_BUCKETS],fill[OPTIDX_BUCKETS],total=0;
+  int keylen[512];
+  assert(sequences!=NULL);
+  optidx_sep=0x7fffffff;
+  memset(count,0,sizeof count);
+  for (seq=0; sequences[seq].find!=NULL; seq++) {
+    assert(seq<512);
+    if (*sequences[seq].find=='\0') {
+      if (optidx_sep==0x7fffffff)
+        optidx_sep=seq;
+      keylen[seq]=-2;           /* separator: never a candidate */
+      continue;
+    } /* if */
+    keylen[seq]=optidx_patkey(sequences[seq].find);
+    if (keylen[seq]<0) {
+      for (b=0; b<OPTIDX_BUCKETS; b++)
+        count[b]++;
+    } else {
+      count[optidx_hash(sequences[seq].find,keylen[seq])]++;
+    } /* if */
+  } /* for */
+  for (b=0; b<OPTIDX_BUCKETS; b++) {
+    optidx[b]=(short*)malloc((count[b]+1)*sizeof(short));
+    if (optidx[b]==NULL)
+      error(103);               /* insufficient memory */
+    fill[b]=0;
+    total+=count[b];
+  } /* for */
+  for (seq=0; sequences[seq].find!=NULL; seq++) {
+    if (keylen[seq]==-2)
+      continue;
+    if (keylen[seq]<0) {
+      for (b=0; b<OPTIDX_BUCKETS; b++)
+        optidx[b][fill[b]++]=(short)seq;
+    } else {
+      b=(int)optidx_hash(sequences[seq].find,keylen[seq]);
+      optidx[b][fill[b]++]=(short)seq;
+    } /* if */
+  } /* for */
+  for (b=0; b<OPTIDX_BUCKETS; b++)
+    optidx[b][fill[b]]=-1;
+  optidx_ready=1;
+}
+
+/* candidate list for the instruction that starts at 'line' */
+static const short *optidx_candidates(const char *line,const char *end)
+{
+  static const short none[1]={-1};
+  const char *tok;
+  int len=0;
+  if (line>=end)
+    return none;
+  tok=line;
+  while (*tok=='\t' || *tok==' ')
+    tok++;
+  if (*tok==';') {
+    while (tok[len]!='\0' && tok[len]!=' ' && tok[len]!='\t' && tok[len]!='\n')
+      len++;
+  } else {
+    while (tok[len]!='\0' && tok[len]!=' ' && tok[len]!='\t' && tok[len]!='\n' && tok[len]!=';')
+      len++;
+  } /* if */
+  return optidx[optidx_hash(tok,len)];
+}
+
 static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
 {
   char symbols[MAX_OPT_VARS][MAX_ALIAS+1];
   int seq,match_length,repl_length;
-  int matches;
+  int matches,limit,ci;
+  const short *cand;
   char *debut=start;  /* save original start of the buffer */
+  PC_PROFILE_COUNTER(checks);
+  PC_PROFILE_BEGIN(peephole);
 
   assert(sequences!=NULL);
   /* do not match anything if debug-level is maximum */
   if (pc_optimize>sOPTIMIZE_NONE && sc_status==statWRITE && emit_stgbuf_idx==-1) {
+    if (!optidx_ready)
+      optidx_build();
+    /* with "no macro" optimization the search stops at the first separator */
+    limit=(pc_optimize==sOPTIMIZE_NOMACRO) ? optidx_sep : 0x7fffffff;
     do {
       matches=0;
       start=debut;
       while (start<end) {
-        seq=0;
-        while (sequences[seq].find!=NULL) {
-          assert(seq>=0);
-          if (*sequences[seq].find=='\0') {
-            if (pc_optimize==sOPTIMIZE_NOMACRO) {
-              break;    /* don't look further */
-            } else {
-              seq++;    /* continue with next string */
-              continue;
-            } /* if */
-          } /* if */
+        cand=optidx_candidates(start,end);
+        ci=0;
+        while (cand[ci]>=0 && cand[ci]<limit) {
+          PC_PROFILE_INCREMENT(checks);
+          seq=cand[ci];
           if (matchsequence(start,end,sequences[seq].find,symbols,&match_length)) {
             char *replace=replacesequence(sequences[seq].replace,symbols,&repl_length);
             /* If the replacement is bigger than the original section, we may need
@@ -1798,18 +1904,18 @@ static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
               end-=match_length-repl_length;
               free(replace);
               code_idx-=sequences[seq].savesize;
-              seq=0;                      /* restart search for matches */
               matches++;
+              cand=optidx_candidates(start,end);  /* restart search for matches */
+              ci=0;
             } else {
               /* actually, we should never get here (match_length<repl_length) */
               assert(0);
-              seq++;
+              ci++;
             } /* if */
           } else {
-            seq++;
+            ci++;
           } /* if */
         } /* while */
-        assert(sequences[seq].find==NULL || *sequences[seq].find=='\0' && pc_optimize==sOPTIMIZE_NOMACRO);
         start += strlen(start) + 1;       /* to next string */
       } /* while (start<end) */
     } while (matches>0);
@@ -1817,4 +1923,5 @@ static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
 
   for (start=debut; start<end; start+=strlen(start)+1)
     outputfunc(start);
+  PC_PROFILE_END(peephole,checks);
 }

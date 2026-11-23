@@ -95,7 +95,8 @@ SC_FUNC void pushstk(stkitem val)
     if (newstack==NULL)
       error(102,"parser stack");  /* stack overflow (recursive include?) */
     /* swap the stacks */
-    memcpy(newstack,stack,stkidx*sizeof(stkitem));
+    if (stkidx>0)
+      memcpy(newstack,stack,stkidx*sizeof(stkitem));
     if (stack!=NULL)
       free(stack);
     stack=newstack;
@@ -147,8 +148,10 @@ static char extensions[][6] = { "", ".inc", ".p", ".pawn" };
     error(103);                 /* insufficient memory */
   strcpy(path,name);
   real_path=(char *)malloc(strlen(name)+sizeof(extensions[0]));
-  if (real_path==NULL)
+  if (real_path==NULL) {
+    free(path);
     error(103);                 /* insufficient memory */
+  }
   do {
     found=TRUE;
     ext=strchr(path,'\0');      /* save position */
@@ -165,8 +168,7 @@ static char extensions[][6] = { "", ".inc", ".p", ".pawn" };
             *ptr=DIRSEP_CHAR;
       }
     #endif
-    stat(real_path, &st);
-    if (!S_ISDIR(st.st_mode))   /* ignore directories with the same name */
+    if (stat(real_path,&st)==0 && !S_ISDIR(st.st_mode))
       fp=(FILE*)pc_opensrc(real_path);
     if (fp==NULL) {
       *ext='\0';                /* on failure, restore filename */
@@ -175,7 +177,8 @@ static char extensions[][6] = { "", ".inc", ".p", ".pawn" };
     ext_idx++;
   } while (!found && ext_idx<(sizeof extensions / sizeof extensions[0]));
   if (!found) {
-    *ext='\0';                  /* restore filename */
+    free(real_path);
+    free(path);
     return FALSE;
   } /* if */
   PUSHSTK_P(inpf);
@@ -1134,9 +1137,13 @@ static int command(void)
             lptr=getstring((unsigned char*)name,sizeof name,lptr);
           } else {
             int i;
-            for (i=0; i<sizeof name && alphanum(*lptr); i++,lptr++)
+            for (i=0; i<sNAMEMAX && alphanum(*lptr); i++,lptr++)
               name[i]=*lptr;
             name[i]='\0';
+            if (alphanum(*lptr)) {
+              error(93,sNAMEMAX);
+              break;
+            }
           } /* if */
           if (!cp_set(name))
             error(108);         /* codepage mapping file not found */
@@ -1178,9 +1185,13 @@ static int command(void)
             lptr=getstring((unsigned char*)name,sizeof name,lptr);
           } else {
             int i;
-            for (i=0; i<sizeof name && (alphanum(*lptr) || *lptr=='-'); i++,lptr++)
+            for (i=0; i<sNAMEMAX && (alphanum(*lptr) || *lptr=='-'); i++,lptr++)
               name[i]=*lptr;
             name[i]='\0';
+            if (alphanum(*lptr) || *lptr=='-') {
+              error(93,sNAMEMAX);
+              break;
+            }
           } /* if */
           if (strlen(name)==0) {
             curlibrary=NULL;
@@ -1202,9 +1213,13 @@ static int command(void)
           /* first gather all information, start with the tag name */
           while (*lptr<=' ' && *lptr!='\0')
             lptr++;
-          for (i=0; i<sizeof name && alphanum(*lptr); i++,lptr++)
+          for (i=0; i<sNAMEMAX && alphanum(*lptr); i++,lptr++)
             name[i]=*lptr;
           name[i]='\0';
+          if (alphanum(*lptr)) {
+            error(93,sNAMEMAX);
+            break;
+          }
           /* then the precision (for fixed point arithmetic) */
           while (*lptr<=' ' && *lptr!='\0')
             lptr++;
@@ -1245,9 +1260,13 @@ static int command(void)
             /* get the name */
             while (*lptr<=' ' && *lptr!='\0')
               lptr++;
-            for (i=0; i<sizeof name && alphanum(*lptr); i++,lptr++)
+            for (i=0; i<sNAMEMAX && alphanum(*lptr); i++,lptr++)
               name[i]=*lptr;
             name[i]='\0';
+            if (alphanum(*lptr)) {
+              error(93,sNAMEMAX);
+              break;
+            }
             /* get the symbol */
             sym=findloc(name);
             if (sym==NULL)
@@ -1309,9 +1328,13 @@ static int command(void)
           /* first gather all information, start with the tag name */
           while (*lptr<=' ' && *lptr!='\0')
             lptr++;
-          for (i=0; i<sizeof name && *lptr>' '; i++,lptr++)
+          for (i=0; i<sNAMEMAX && *lptr>' '; i++,lptr++)
             name[i]=*lptr;
           name[i]='\0';
+          if (*lptr>' ') {
+            error(93,sNAMEMAX);
+            break;
+          }
           parsesingleoption(name);
         } else {
           error(207);           /* unknown #pragma */
@@ -1341,7 +1364,7 @@ static int command(void)
       insert_dbgline(fline);
       while (*lptr<=' ' && *lptr!='\0')
         lptr++;
-      for (i=0; i<40 && (isalpha(*lptr) || *lptr=='.'); i++,lptr++)
+      for (i=0; i<sizeof name-1 && (isalpha(*lptr) || *lptr=='.'); i++,lptr++)
         name[i]=(char)tolower(*lptr);
       name[i]='\0';
       stgwrite("\t");
@@ -1895,10 +1918,15 @@ static void substallpatterns(unsigned char *line,int buffersize)
 SC_FUNC void preprocess(void)
 {
   int iscommand;
+  PC_PROFILE_COUNTER(lines);
+  PC_PROFILE_BEGIN(preprocess);
 
-  if (!freading)
+  if (!freading) {
+    PC_PROFILE_END(preprocess,0);
     return;
+  }
   do {
+    PC_PROFILE_INCREMENT(lines);
     readline(pline);
     stripcomment(pline);  /* ??? no need for this when reading back from list file (in the second pass) */
     lptr=pline;           /* set "line pointer" to start of the parsing buffer */
@@ -1926,6 +1954,7 @@ SC_FUNC void preprocess(void)
         pc_writeasm(outf,(char*)pline);
     } /* if */
   } while (iscommand!=CMD_NONE && iscommand!=CMD_TERM && freading); /* enddo */
+  PC_PROFILE_END(preprocess,lines);
 }
 
 static const unsigned char *unpackedstring(const unsigned char *lptr,int *flags)
@@ -2152,7 +2181,39 @@ char *sc_tokens[] = {
          "-function-", "-native function-", "-nonnegative integer-"
        };
 
-SC_FUNC int lex(cell *lexvalue,char **lexsym)
+static unsigned char chartab[256];      /* bit 0: alpha, bit 1: digit */
+static int chartab_ready;
+static void chartab_init(void);
+#define LEXTAB_MAX 40
+static short lextab_ops[256][LEXTAB_MAX+1];
+static short lextab_words[256][LEXTAB_MAX+1];
+static int lextab_ready=0;
+
+static void lextab_init(void)
+{
+  int c,i,nops[256],nwords[256];
+  for (c=0; c<256; c++) {
+    nops[c]=nwords[c]=0;
+    lextab_ops[c][0]=lextab_words[c][0]=-1;
+  } /* for */
+  for (i=tFIRST; i<=tLAST; i++) {
+    c=(unsigned char)*sc_tokens[i-tFIRST];
+    if (i<=tMIDDLE) {
+      assert(nops[c]<LEXTAB_MAX);
+      lextab_ops[c][nops[c]++]=(short)(i-tFIRST);
+      lextab_ops[c][nops[c]]=-1;
+    } else {
+      assert(nwords[c]<LEXTAB_MAX);
+      lextab_words[c][nwords[c]++]=(short)(i-tFIRST);
+      lextab_words[c][nwords[c]]=-1;
+    } /* if */
+  } /* for */
+  if (!chartab_ready)
+    chartab_init();
+  lextab_ready=1;
+}
+
+static int lex_token(cell *lexvalue,char **lexsym)
 {
   int i,toolong,newline,stringflags;
   char **tokptr;
@@ -2198,36 +2259,43 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
         stmtindent++;
   } /* if */
 
-  i=tFIRST;
-  tokptr=sc_tokens;
-  while (i<=tMIDDLE) {  /* match multi-character operators */
-    if (*lptr==**tokptr && match(*tokptr,FALSE)) {
-      _lextok=i;
-      if (pc_docexpr)   /* optionally concatenate to documentation string */
-        insert_autolist(*tokptr);
-      return _lextok;
-    } /* if */
-    i+=1;
-    tokptr+=1;
-  } /* while */
-  while (i<=tLAST) {    /* match reserved words and compiler directives */
-    if (*lptr==**tokptr && match(*tokptr,TRUE)) {
-      _lextok=i;
-      errorset(sRESET,0); /* reset error flag (clear the "panic mode")*/
-      if (pc_docexpr)   /* optionally concatenate to documentation string */
-        insert_autolist(*tokptr);
-      return _lextok;
-    } /* if */
-    i+=1;
-    tokptr+=1;
-  } /* while */
+  /* Only tokens that start with the same character as the input can match, so
+   * the candidates are looked up by first character (in table order). */
+  if (!lextab_ready)
+    lextab_init();
+  {
+    const short *cand=lextab_ops[(unsigned char)*lptr];
+    for (; *cand>=0; cand++) {  /* match multi-character operators */
+      i=tFIRST+*cand;
+      tokptr=sc_tokens+*cand;
+      if (match(*tokptr,FALSE)) {
+        _lextok=i;
+        if (pc_docexpr)   /* optionally concatenate to documentation string */
+          insert_autolist(*tokptr);
+        return _lextok;
+      } /* if */
+    } /* for */
+    cand=lextab_words[(unsigned char)*lptr];
+    for (; *cand>=0; cand++) {  /* match reserved words and compiler directives */
+      i=tFIRST+*cand;
+      tokptr=sc_tokens+*cand;
+      if (match(*tokptr,TRUE)) {
+        _lextok=i;
+        errorset(sRESET,0); /* reset error flag (clear the "panic mode")*/
+        if (pc_docexpr)   /* optionally concatenate to documentation string */
+          insert_autolist(*tokptr);
+        return _lextok;
+      } /* if */
+    } /* for */
+  }
 
   starttoken=lptr;      /* save start pointer (for concatenating to documentation string) */
-  if ((i=number(&_lexval,lptr))!=0) {   /* number */
+  /* all numeric formats start with a digit: skip the parsers for other tokens */
+  if ((chartab[(unsigned char)*lptr] & 2)!=0 && (i=number(&_lexval,lptr))!=0) {   /* number */
     _lextok=tNUMBER;
     *lexvalue=_lexval;
     lptr+=i;
-  } else if ((i=ftoi(&_lexval,lptr))!=0) {
+  } else if ((chartab[(unsigned char)*lptr] & 2)!=0 && (i=ftoi(&_lexval,lptr))!=0) {
     _lextok=tRATIONAL;
     *lexvalue=_lexval;
     lptr+=i;
@@ -2328,6 +2396,15 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
     } /* if */
   } /* if */
   return _lextok;
+}
+
+SC_FUNC int lex(cell *lexvalue,char **lexsym)
+{
+  int token;
+  PC_PROFILE_BEGIN(lex);
+  token=lex_token(lexvalue,lexsym);
+  PC_PROFILE_END(lex,1);
+  return token;
 }
 
 /*  lexpush
@@ -2650,9 +2727,20 @@ static cell litchar(const unsigned char **lptr,int flags)
  *  Test if character "c" is alphabetic ("a".."z"), an underscore ("_")
  *  or an "at" sign ("@"). The "@" is an extension to standard C.
  */
+
+static void chartab_init(void)
+{
+  int i;
+  for (i=0; i<256; i++)
+    chartab[i]=(unsigned char)((isalpha(i) || i=='_' || i==PUBLIC_CHAR ? 1 : 0) | (isdigit(i) ? 2 : 0));
+  chartab_ready=1;
+}
+
 static int alpha(char c)
 {
-  return (isalpha(c) || c=='_' || c==PUBLIC_CHAR);
+  if (!chartab_ready)
+    chartab_init();
+  return chartab[(unsigned char)c] & 1;
 }
 
 /*  alphanum
@@ -2661,7 +2749,9 @@ static int alpha(char c)
  */
 SC_FUNC int alphanum(char c)
 {
-  return (alpha(c) || isdigit(c));
+  if (!chartab_ready)
+    chartab_init();
+  return chartab[(unsigned char)c] & 3;
 }
 
 /*  ishex
@@ -2846,13 +2936,21 @@ static void symbol_cache_remove(symbol *sym)
  * In the global list, the symbols are kept in sorted order, so that the
  * public functions are written in sorted order.
  */
+static symbol *last_global_insert;
+
 static symbol *add_symbol(symbol *root,symbol *entry,int sort)
 {
   symbol *newsym;
+  PC_PROFILE_BEGIN(symbols);
 
-  if (sort)
+  if (sort) {
+    /* Every symbol preceding the last insertion compared less than its name.
+     * Skip that prefix for increasing names, preserving equal-name ordering. */
+    if (last_global_insert!=NULL && strcmp(entry->name,last_global_insert->name)>0)
+      root=last_global_insert;
     while (root->next!=NULL && strcmp(entry->name,root->next->name)>0)
       root=root->next;
+  }
 
   if ((newsym=(symbol *)malloc(sizeof(symbol)))==NULL) {
     error(103);
@@ -2862,8 +2960,11 @@ static symbol *add_symbol(symbol *root,symbol *entry,int sort)
   newsym->next=root->next;
   root->next=newsym;
   newsym->htnext=NULL;
+  if (sort)
+    last_global_insert=newsym;
   if (newsym->vclass==sGLOBAL)
     symbol_cache_add(newsym);
+  PC_PROFILE_END(symbols,1);
   return newsym;
 }
 
@@ -2875,6 +2976,8 @@ static void free_symbol(symbol *sym)
    * kind of the symbol
    */
   assert(sym!=NULL);
+  if (sym==last_global_insert)
+    last_global_insert=NULL;
   if (sym->ident==iFUNCTN) {
     /* run through the argument list; "default array" arguments
      * must be freed explicitly; the tag list must also be freed */
@@ -2906,6 +3009,7 @@ static void free_symbol(symbol *sym)
   } /* if */
   assert(sym->refer!=NULL);
   free(sym->refer);
+  free(sym->refer_hash);
   if (sym->documentation!=NULL)
     free(sym->documentation);
   if (sym->vclass==sGLOBAL)
@@ -2935,6 +3039,9 @@ SC_FUNC void delete_symbols(symbol *root,int level,int delete_labels,int delete_
   symbol *sym,*parent_sym;
   constvalue *stateptr;
   int mustdelete;
+
+  if (root==&glbtab)
+    last_global_insert=NULL;
 
   /* erase only the symbols with a deeper nesting level than the
    * specified nesting level */
@@ -3016,14 +3123,17 @@ SC_FUNC void rename_symbol(symbol *sym,const char *newname)
 {
   const int isglobal=(sym->vclass==sGLOBAL);
 
-  if (isglobal)
+  if (isglobal) {
     symbol_cache_remove(sym);
+    sym->htnext=NULL;
+    last_global_insert=NULL;
+  }
   strcpy(sym->name,newname);
   if (isglobal)
     symbol_cache_add(sym);
 }
 
-static symbol *find_symbol(const symbol *root,const char *name,int fnumber,int automaton,int *cmptag)
+static symbol *find_matching_symbol(const symbol *root,const char *name,int fnumber,int automaton,int *cmptag)
 {
   symbol *firstmatch=NULL;
   symbol *sym=root->next;
@@ -3036,7 +3146,7 @@ static symbol *find_symbol(const symbol *root,const char *name,int fnumber,int a
   } /* if */
 
   while (sym!=NULL) {
-    if ( (is_global || strcmp(name,sym->name)==0)           /* check name */
+    if (strcmp(name,sym->name)==0                         /* check full name, including hash collisions */
         && (sym->parent==NULL || sym->ident==iCONSTEXPR)    /* sub-types (hierarchical types) are skipped, except for enum fields */
         && (sym->fnumber<0 || sym->fnumber==fnumber))       /* check file number for scope */
     {
@@ -3070,6 +3180,15 @@ static symbol *find_symbol(const symbol *root,const char *name,int fnumber,int a
   return firstmatch;
 }
 
+static symbol *find_symbol(const symbol *root,const char *name,int fnumber,int automaton,int *cmptag)
+{
+  symbol *result;
+  PC_PROFILE_BEGIN(symbols);
+  result=find_matching_symbol(root,name,fnumber,automaton,cmptag);
+  PC_PROFILE_END(symbols,1);
+  return result;
+}
+
 static symbol *find_symbol_child(const symbol *root,const symbol *sym)
 {
   if (sym->child && sym->child->parent==sym)
@@ -3081,6 +3200,39 @@ static symbol *find_symbol_child(const symbol *root,const symbol *sym)
  * bywhom will be the function that uses a variable or that calls
  * the function.
  */
+static unsigned referrer_hash(const symbol *sym)
+{
+  uintptr_t key=(uintptr_t)sym;
+  key>>=4;
+  key^=key>>11;
+  return (unsigned)key;
+}
+
+static void insert_referrer_hash(symbol **table,int capacity,symbol *bywhom)
+{
+  unsigned slot=referrer_hash(bywhom) & (capacity-1);
+  while (table[slot]!=NULL)
+    slot=(slot+1) & (capacity-1);
+  table[slot]=bywhom;
+}
+
+static void grow_referrer_hash(symbol *entry,int capacity)
+{
+  symbol **table=(symbol **)calloc(capacity,sizeof(*table));
+  int i,count=0;
+  if (table==NULL)
+    return;                   /* linear lookup remains correct on allocation failure */
+  for (i=0; i<entry->numrefers; i++)
+    if (entry->refer[i]!=NULL) {
+      insert_referrer_hash(table,capacity,entry->refer[i]);
+      count++;
+    }
+  free(entry->refer_hash);
+  entry->refer_hash=table;
+  entry->refer_hash_capacity=capacity;
+  entry->refer_hash_count=count;
+}
+
 SC_FUNC int refer_symbol(symbol *entry,symbol *bywhom)
 {
   int count;
@@ -3089,13 +3241,21 @@ SC_FUNC int refer_symbol(symbol *entry,symbol *bywhom)
   assert(entry!=NULL);
   assert(entry->refer!=NULL);
 
-  /* see if it is already there */
-  for (count=0; count<entry->numrefers && entry->refer[count]!=bywhom; count++)
-    /* nothing */;
-  if (count<entry->numrefers) {
-    assert(entry->refer[count]==bywhom);
-    return TRUE;
-  } /* if */
+  if (entry->refer_hash==NULL && entry->numrefers>=32)
+    grow_referrer_hash(entry,entry->numrefers*2);
+  if (entry->refer_hash!=NULL) {
+    unsigned slot=referrer_hash(bywhom) & (entry->refer_hash_capacity-1);
+    while (entry->refer_hash[slot]!=NULL) {
+      if (entry->refer_hash[slot]==bywhom)
+        return TRUE;
+      slot=(slot+1) & (entry->refer_hash_capacity-1);
+    }
+  } else {
+    for (count=0; count<entry->numrefers && entry->refer[count]!=bywhom; count++)
+      /* nothing */;
+    if (count<entry->numrefers)
+      return TRUE;
+  }
 
   /* see if there is an empty spot in the referrer list */
   for (count=0; count<entry->numrefers && entry->refer[count]!=NULL; count++)
@@ -3120,6 +3280,15 @@ SC_FUNC int refer_symbol(symbol *entry,symbol *bywhom)
   /* add the referrer */
   assert(entry->refer[count]==NULL);
   entry->refer[count]=bywhom;
+  if (entry->refer_hash!=NULL) {
+    int capacity=entry->refer_hash_capacity;
+    if ((entry->refer_hash_count+1)*2>=capacity)
+      grow_referrer_hash(entry,capacity*2);
+    if (entry->refer_hash_capacity==capacity) {
+      insert_referrer_hash(entry->refer_hash,entry->refer_hash_capacity,bywhom);
+      entry->refer_hash_count++;
+    }
+  }
   return TRUE;
 }
 

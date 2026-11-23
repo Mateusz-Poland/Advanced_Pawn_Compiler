@@ -19,12 +19,12 @@ AppIcon ICON "../bin/pawn.ico"
 #define VERSIONSTR           VERSION_STR "\0"
 #if defined STAND_ALONE
 #define VERSIONNAME          "pawncc.exe\0"
-#define VERSIONDESCRIPTION   "Pawn Compiler\0"
-#define VERSIONPRODUCTNAME   "pawncc\0"
+#define VERSIONDESCRIPTION   "Advanced Pawn Compiler\0"
+#define VERSIONPRODUCTNAME   "APC\0"
 #else
 #define VERSIONNAME          "libpawnc.dll\0"
-#define VERSIONDESCRIPTION   "Pawn Compiler library\0"
-#define VERSIONPRODUCTNAME   "libpawnc\0"
+#define VERSIONDESCRIPTION   "APC compiler library\0"
+#define VERSIONPRODUCTNAME   "APC\0"
 #endif
 #define VERSIONCOMPANYNAME   "ITB CompuPhase\0"
 #define VERSIONCOPYRIGHT     "Copyright \251 1998-2006 ITB CompuPhase\0"

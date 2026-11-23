@@ -161,7 +161,10 @@ static char *prefix[3]={ "error", "fatal error", "warning" };
  */
 void *pc_opensrc(char *filename)
 {
-  return fopen(filename,"rt");
+  FILE *fp=fopen(filename,"rt");
+  if (fp!=NULL)
+    setvbuf(fp,NULL,_IOFBF,64*1024);
+  return fp;
 }
 
 /* pc_createsrc()
@@ -243,7 +246,11 @@ void pc_resetsrc(void *handle,void *position)
  */
 char *pc_readsrc(void *handle,unsigned char *target,int maxchars)
 {
-  return fgets((char*)target,maxchars,(FILE*)handle);
+  char *result;
+  PC_PROFILE_BEGIN(read);
+  result=fgets((char*)target,maxchars,(FILE*)handle);
+  PC_PROFILE_END(read,result!=NULL ? strlen(result) : 0);
+  return result;
 }
 
 /* pc_writesrc()
@@ -333,7 +340,8 @@ void *pc_openbin(char *filename)
   FILE *fbin;
 
   fbin=fopen(filename,"wb");
-  setvbuf(fbin,NULL,_IOFBF,1UL<<20);
+  if (fbin!=NULL)
+    setvbuf(fbin,NULL,_IOFBF,1UL<<20);
   return fbin;
 }
 
@@ -350,13 +358,19 @@ void pc_closebin(void *handle,int deletefile)
  */
 void pc_resetbin(void *handle,long offset)
 {
-  fflush((FILE*)handle);
-  fseek((FILE*)handle,offset,SEEK_SET);
+  PC_PROFILE_BEGIN(write);
+  if (fflush((FILE*)handle)!=0 || fseek((FILE*)handle,offset,SEEK_SET)!=0)
+    error(101,binfname);
+  PC_PROFILE_END(write,0);
 }
 
 int pc_writebin(void *handle,void *buffer,int size)
 {
-  return (int)fwrite(buffer,1,size,(FILE*)handle) == size;
+  size_t written;
+  PC_PROFILE_BEGIN(write);
+  written=fwrite(buffer,1,size,(FILE*)handle);
+  PC_PROFILE_END(write,written);
+  return written==(size_t)size;
 }
 
 long pc_lengthbin(void *handle)

@@ -1,36 +1,15 @@
-<!--
-This area is for:
-- Bug reports
-- Feature suggestions
-- Questions directly regarding the compiler's implementation, command arguments
-  or usage. This is NOT a place to ask questions about compiler errors or
-  warnings you are getting UNLESS those errors or warnings are unexpected and
-  the result of a possible bug.
+## Bug report
 
-For any other questions, post on the SA:MP forum or the unofficial SA:MP
-Discord server in the #programming channel.
+**APC version:**
 
-The issues section of this repository is managed by @Southclaws who will assign
-labels etc.
--->
+**Operating system:**
 
-**Is this a BUG REPORT, FEATURE REQUEST or QUESTION?**:
+**Compiler command and flags:**
 
-* [ ] Bug Report
-* [ ] Feature Request
-* [ ] Question
+**Expected behavior:**
 
-**What happened**:
+**Actual behavior:**
 
-**What you expected to happen**:
+**Minimal reproducible Pawn source:**
 
-**How to reproduce it (as minimally and precisely as possible)**:
-
-**Anything else we need to know?**:
-
-**Environment**:
-
-* Operating System
-* Compiler version
-* How are you invoking the compiler? Pawno, Sublime, vscode, sampctl or command-line?
-* If using sampctl, the version number
+**Additional context:**

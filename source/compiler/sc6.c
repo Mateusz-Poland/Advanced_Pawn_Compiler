@@ -39,7 +39,7 @@
 #endif
 
 
-static void append_dbginfo(FILE *fout);
+static int append_dbginfo(FILE *fout);
 
 
 typedef cell (SC_FASTCALL *OPCODE_PROC)(FILE *fbin,char *params,cell opcode);
@@ -309,14 +309,30 @@ static void write_encoded_n(FILE *fbin,ucell c,int num)
     bytes_out += num*len;
     if (bytes_out-bytes_in>=AMX_COMPACTMARGIN-2)
       longjmp(compact_err,1);
-    while (num-->0)
-      writeerror |= !pc_writebin(fbin,bytes,len);
   } else {
     c=aligncell(c);
-    while (num-->0) {
-      assert((pc_lengthbin(fbin) % sizeof(cell)) == 0);
-      writeerror |= !pc_writebin(fbin,&c,sizeof c);
-    } /* while */
+    bytes=(unsigned char *)&c;
+    len=sizeof c;
+    assert((pc_lengthbin(fbin) % sizeof(cell)) == 0);
+  }
+  if (num>1) {
+    unsigned char block[4096];
+    int capacity=sizeof block/len;
+    int count=num<capacity ? num : capacity;
+    int filled=1;
+    memcpy(block,bytes,len);
+    while (filled<count) {
+      int extra=count-filled<filled ? count-filled : filled;
+      memcpy(block+filled*len,block,extra*len);
+      filled+=extra;
+    }
+    while (num>0) {
+      int chunk=num<count ? num : count;
+      writeerror |= !pc_writebin(fbin,block,chunk*len);
+      num-=chunk;
+    }
+  } else if (num==1) {
+    writeerror |= !pc_writebin(fbin,bytes,len);
   } /* if */
 }
 
@@ -715,40 +731,76 @@ static OPCODE opcodelist[] = {
 
 static int findopcode(char *instr,int maxlen)
 {
-  int low,high,mid,cmp;
+  /* case insensitive hash lookup (the opcode list is static); the names are
+   * kept in lower case copies so that no locale-aware compare is needed */
+  static short table[512];
+  static char lname[sizeof opcodelist/sizeof opcodelist[0]][MAX_INSTR_LEN];
+  static int ready=0;
+  int i,len;
+  unsigned h;
   char str[MAX_INSTR_LEN];
 
   if (maxlen>=MAX_INSTR_LEN)
     return 0;
-  strlcpy(str,instr,maxlen+1);
-  /* look up the instruction with a binary search
-   * the assembler is case insensitive to instructions (but case sensitive
-   * to symbols)
-   */
-  low=1;                /* entry 0 is reserved (for "not found") */
-  high=(sizeof opcodelist / sizeof opcodelist[0])-1;
-  while (low<high) {
-    mid=(low+high)/2;
-    assert(opcodelist[mid].name!=NULL);
-    cmp=stricmp(str,opcodelist[mid].name);
-    if (cmp>0)
-      low=mid+1;
-    else
-      high=mid;
+  if (!ready) {
+    memset(table,0,sizeof table);
+    for (i=1; i<(int)(sizeof opcodelist/sizeof opcodelist[0]); i++) {
+      const char *p=opcodelist[i].name;
+      int n;
+      for (n=0,h=5381; p[n]!='\0' && n<MAX_INSTR_LEN-1; n++) {
+        lname[i][n]=(char)tolower((unsigned char)p[n]);
+        h=h*33u+(unsigned char)lname[i][n];
+      } /* for */
+      lname[i][n]='\0';
+      h&=511;
+      while (table[h]!=0)
+        h=(h+1)&511;
+      table[h]=(short)i;
+    } /* for */
+    ready=1;
+  } /* if */
+  for (len=0,h=5381; len<maxlen; len++) {
+    unsigned char ch=(unsigned char)instr[len];
+    if (ch=='\0')
+      break;
+    ch=(unsigned char)tolower(ch);
+    str[len]=(char)ch;
+    h=h*33u+ch;
+  } /* for */
+  str[len]='\0';
+  h&=511;
+  while (table[h]!=0) {
+    if (strcmp(str,lname[table[h]])==0)
+      return table[h];
+    h=(h+1)&511;
   } /* while */
-
-  assert(low==high);
-  if (stricmp(str,opcodelist[low].name)==0)
-    return low;         /* found */
   return 0;             /* not found, return special index */
+}
+
+static void append_amx_entry(unsigned char *metadata,long *stubofs,long *nameofs,
+                             ucell address,const char *name)
+{
+  AMX_FUNCSTUBNT entry;
+  size_t length=strlen(name)+1;
+
+  entry.address=address;
+  entry.nameofs=*nameofs;
+  #if BYTE_ORDER==BIG_ENDIAN
+    align32(&entry.address);
+    align32(&entry.nameofs);
+  #endif
+  memcpy(metadata+*stubofs,&entry,sizeof entry);
+  memcpy(metadata+*nameofs,name,length);
+  *stubofs+=sizeof entry;
+  *nameofs+=length;
 }
 
 SC_FUNC int assemble(FILE *fout,FILE *fin)
 {
   AMX_HEADER hdr;
-  AMX_FUNCSTUBNT func;
   int numpublics,numnatives,numlibraries,numpubvars,numtags,padding;
-  long nametablesize,nameofs;
+  uint64_t nametablesize,tableend,codeoffset,dataoffset,heapoffset;
+  long stubofs,nameofs,filesize;
   #if PAWN_CELL_SIZE > 32
     char line[512];
   #else
@@ -756,11 +808,15 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
   #endif
   char *instr,*params;
   int i,pass,size;
-  int16_t count;
+  int16_t maxname;
   symbol *sym, **nativelist;
   constvalue *constptr;
   cell mainaddr;
-  char nullchar;
+  unsigned char *metadata;
+  PC_PROFILE_COUNTER(instructions);
+  PC_PROFILE_BEGIN(assemble);
+  PC_PROFILE_BEGIN(amx);
+
 
   /* if compression failed, restart the assembly with compaction switched off */
   if (setjmp(compact_err)!=0) {
@@ -838,15 +894,22 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
     } /* if */
   } /* for */
 
-  /* pad the header to sc_dataalign
-   * => thereby the code segment is aligned
-   * => since the code segment is padded to a sc_dataalign boundary, the data segment is aligned
-   * => and thereby the stack top is aligned too
-   */
+  /* Align the end of the metadata, including all stubs and names. */
+  tableend=sizeof hdr+((uint64_t)numpublics+numnatives+numlibraries+numpubvars+numtags)
+          *sizeof(AMX_FUNCSTUBNT);
   assert(sc_dataalign!=0);
-  padding= (int)(sc_dataalign - (sizeof hdr + nametablesize) % sc_dataalign);
+  padding=(int)(sc_dataalign-(tableend+nametablesize)%sc_dataalign);
   if (padding==sc_dataalign)
     padding=0;
+  codeoffset=tableend+nametablesize+padding;
+  if (code_idx<0 || glb_declared<0 || pc_stksize<0
+      || codeoffset>INT32_MAX || code_idx>INT32_MAX
+      || glb_declared>INT32_MAX/sizeof(cell) || pc_stksize>INT32_MAX/sizeof(cell))
+    error(105);
+  dataoffset=codeoffset+(uint64_t)code_idx;
+  heapoffset=dataoffset+(uint64_t)glb_declared*sizeof(cell);
+  if (heapoffset+(uint64_t)pc_stksize*sizeof(cell)>INT32_MAX)
+    error(105);
 
   /* write the abstract machine header */
   memset(&hdr, 0, sizeof hdr);
@@ -867,39 +930,27 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
   hdr.pubvars=hdr.libraries + numlibraries*sizeof(AMX_FUNCSTUBNT);
   hdr.tags=hdr.pubvars + numpubvars*sizeof(AMX_FUNCSTUBNT);
   hdr.nametable=hdr.tags + numtags*sizeof(AMX_FUNCSTUBNT);
-  hdr.cod=hdr.nametable + nametablesize + padding;
-  hdr.dat=hdr.cod + code_idx;
-  hdr.hea=hdr.dat + glb_declared*sizeof(cell);
-  hdr.stp=hdr.hea + pc_stksize*sizeof(cell);
+  hdr.cod=(int32_t)codeoffset;
+  hdr.dat=(int32_t)dataoffset;
+  hdr.hea=(int32_t)heapoffset;
+  hdr.stp=(int32_t)(heapoffset+(uint64_t)pc_stksize*sizeof(cell));
   hdr.cip=mainaddr;
   hdr.size=hdr.hea; /* preset, this is incorrect in case of compressed output */
-  pc_writebin(fout,&hdr,sizeof hdr);
-
-  /* dump zeros up to the rest of the header, so that we can easily "seek" */
-  nullchar='\0';
-  for (nameofs=sizeof hdr; nameofs<hdr.cod; nameofs++)
-    pc_writebin(fout,&nullchar,1);
+  /* Buffer the tables and names so they can be written in file order. The
+   * header itself is filled in after the final code size is known. */
+  metadata=(unsigned char *)calloc((size_t)hdr.cod,1);
+  if (metadata==NULL)
+    error(103);
+  stubofs=hdr.publics;
   nameofs=hdr.nametable+sizeof(int16_t);
 
   /* write the public functions table */
-  count=0;
   for (sym=glbtab.next; sym!=NULL; sym=sym->next) {
     if (sym->ident==iFUNCTN
         && (sym->usage & uPUBLIC)!=0 && (sym->usage & uDEFINE)!=0)
     {
       assert(sym->vclass==sGLOBAL);
-      func.address=sym->addr;
-      func.nameofs=nameofs;
-      #if BYTE_ORDER==BIG_ENDIAN
-        align32(&func.address);
-        align32(&func.nameofs);
-      #endif
-      pc_resetbin(fout,hdr.publics+count*sizeof(AMX_FUNCSTUBNT));
-      pc_writebin(fout,&func,sizeof func);
-      pc_resetbin(fout,nameofs);
-      pc_writebin(fout,sym->name,strlen(sym->name)+1);
-      nameofs+=strlen(sym->name)+1;
-      count++;
+      append_amx_entry(metadata,&stubofs,&nameofs,sym->addr,sym->name);
     } /* if */
   } /* for */
 
@@ -916,8 +967,10 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
    */
   if (numnatives>0) {
     nativelist=(symbol **)malloc(numnatives*sizeof(symbol *));
-    if (nativelist==NULL)
+    if (nativelist==NULL) {
+      free(metadata);
       error(103);               /* insufficient memory */
+    }
     #if !defined NDEBUG
       memset(nativelist,0,numnatives*sizeof(symbol *)); /* for NULL checking */
     #endif
@@ -927,7 +980,6 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
         nativelist[(int)sym->addr]=sym;
       } /* if */
     } /* for */
-    count=0;
     for (i=0; i<numnatives; i++) {
       char alias[sNAMEMAX+1];
       sym=nativelist[i];
@@ -937,96 +989,53 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
         strcpy(alias,sym->name);
       } /* if */
       assert(sym->vclass==sGLOBAL);
-      func.address=0;
-      func.nameofs=nameofs;
-      #if BYTE_ORDER==BIG_ENDIAN
-        align32(&func.address);
-        align32(&func.nameofs);
-      #endif
-      pc_resetbin(fout,hdr.natives+count*sizeof(AMX_FUNCSTUBNT));
-      pc_writebin(fout,&func,sizeof func);
-      pc_resetbin(fout,nameofs);
-      pc_writebin(fout,alias,strlen(alias)+1);
-      nameofs+=strlen(alias)+1;
-      count++;
+      append_amx_entry(metadata,&stubofs,&nameofs,0,alias);
     } /* for */
     free(nativelist);
   } /* if */
 
   /* write the libraries table */
   if (pc_addlibtable) {
-    count=0;
     for (constptr=libname_tab.first; constptr!=NULL; constptr=constptr->next) {
       if (constptr->value>0) {
         assert(strlen(constptr->name)>0);
-        func.address=0;
-        func.nameofs=nameofs;
-        #if BYTE_ORDER==BIG_ENDIAN
-          align32(&func.address);
-          align32(&func.nameofs);
-        #endif
-        pc_resetbin(fout,hdr.libraries+count*sizeof(AMX_FUNCSTUBNT));
-        pc_writebin(fout,&func,sizeof func);
-        pc_resetbin(fout,nameofs);
-        pc_writebin(fout,constptr->name,strlen(constptr->name)+1);
-        nameofs+=strlen(constptr->name)+1;
-        count++;
+        append_amx_entry(metadata,&stubofs,&nameofs,0,constptr->name);
       } /* if */
     } /* for */
   } /* if */
 
   /* write the public variables table */
-  count=0;
   for (sym=glbtab.next; sym!=NULL; sym=sym->next) {
     if (sym->ident==iVARIABLE && (sym->usage & uPUBLIC)!=0) {
       if ((sym->usage & uSTOCK)!=0 && (sym->usage & (uREAD | uWRITTEN))==0)
         continue;
       assert((sym->usage & uDEFINE)!=0);
       assert(sym->vclass==sGLOBAL);
-      func.address=sym->addr;
-      func.nameofs=nameofs;
-      #if BYTE_ORDER==BIG_ENDIAN
-        align32(&func.address);
-        align32(&func.nameofs);
-      #endif
-      pc_resetbin(fout,hdr.pubvars+count*sizeof(AMX_FUNCSTUBNT));
-      pc_writebin(fout,&func,sizeof func);
-      pc_resetbin(fout,nameofs);
-      pc_writebin(fout,sym->name,strlen(sym->name)+1);
-      nameofs+=strlen(sym->name)+1;
-      count++;
+      append_amx_entry(metadata,&stubofs,&nameofs,sym->addr,sym->name);
     } /* if */
   } /* for */
 
   /* write the public tagnames table */
-  count=0;
   for (constptr=tagname_tab.first; constptr!=NULL; constptr=constptr->next) {
     if ((constptr->value & PUBLICTAG)!=0) {
       assert(strlen(constptr->name)>0);
-      func.address=constptr->value & TAGMASK;
-      func.nameofs=nameofs;
-      #if BYTE_ORDER==BIG_ENDIAN
-        align32(&func.address);
-        align32(&func.nameofs);
-      #endif
-      pc_resetbin(fout,hdr.tags+count*sizeof(AMX_FUNCSTUBNT));
-      pc_writebin(fout,&func,sizeof func);
-      pc_resetbin(fout,nameofs);
-      pc_writebin(fout,constptr->name,strlen(constptr->name)+1);
-      nameofs+=strlen(constptr->name)+1;
-      count++;
+      append_amx_entry(metadata,&stubofs,&nameofs,constptr->value & TAGMASK,constptr->name);
     } /* if */
   } /* for */
 
   /* write the "maximum name length" field in the name table */
-  assert(nameofs==hdr.nametable+nametablesize);
-  pc_resetbin(fout,hdr.nametable);
-  count=sNAMEMAX;
+  assert(stubofs==hdr.nametable);
+  assert((uint64_t)nameofs==tableend+nametablesize);
+  maxname=sNAMEMAX;
   #if BYTE_ORDER==BIG_ENDIAN
-    align16(&count);
+    align16(&maxname);
   #endif
-  pc_writebin(fout,&count,sizeof count);
-  pc_resetbin(fout,hdr.cod);
+  memcpy(metadata+hdr.nametable,&maxname,sizeof maxname);
+  writeerror=!pc_writebin(fout,metadata,hdr.cod);
+  free(metadata);
+  PC_PROFILE_END(amx,hdr.cod);
+  if (writeerror)
+    error(101,binfname);
 
   /* First pass: relocate all labels */
   /* This pass is necessary because the code addresses of labels is only known
@@ -1091,12 +1100,14 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
       i=findopcode(instr,(int)(params-instr));
       if (opcodelist[i].name==NULL)
         error(104, stripwhitespace(instr)); /* invalid assembler instruction */
-      if (opcodelist[i].segment==pass)
+      if (opcodelist[i].segment==pass) {
+        PC_PROFILE_INCREMENT(instructions);
         opcodelist[i].func(fout,skipwhitespace(params),opcodelist[i].opcode);
+      }
     } /* while */
   } /* for */
   if (bytes_out-bytes_in>0)
-    error(106);         /* compression buffer overflow */
+    error(105);         /* compression buffer overflow */
 
   if (lbltab!=NULL) {
     free(lbltab);
@@ -1105,13 +1116,21 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
     #endif
   } /* if */
 
-  if (sc_compress)
-    hdr.size=pc_lengthbin(fout);/* get this value before appending debug info */
-  if (!writeerror && (sc_debug & sSYMBOLIC)!=0)
-    append_dbginfo(fout);       /* optionally append debug file */
+  if (sc_compress) {
+    filesize=pc_lengthbin(fout);/* get this value before appending debug info */
+    if (filesize<hdr.cod)
+      error(101,binfname);
+    if (filesize>INT32_MAX)
+      error(105);
+    hdr.size=(int32_t)filesize;
+  }
+  if (!writeerror && (hdr.flags & AMX_FLAG_DEBUG)!=0 && !append_dbginfo(fout)) {
+    hdr.flags&=~AMX_FLAG_DEBUG;
+    error(240);
+  }
 
   if (writeerror)
-    error(101,"disk full");
+    error(101,binfname);
 
   /* adjust the header */
   size=(int)hdr.cod;    /* save, the value in the header may need to be swapped */
@@ -1133,7 +1152,10 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
     align32(&hdr.cip);
   #endif
   pc_resetbin(fout,0);
-  pc_writebin(fout,&hdr,sizeof hdr);
+  if (!pc_writebin(fout,&hdr,sizeof hdr))
+    error(101,binfname);
+  pc_resetbin(fout,0);          /* detect deferred output errors */
+  PC_PROFILE_END(assemble,instructions);
 
   /* return the size of the header (including name tables, but excluding code
    * or data sections)
@@ -1141,7 +1163,7 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
   return size;
 }
 
-static void append_dbginfo(FILE *fout)
+static int append_dbginfo(FILE *fout)
 {
   AMX_DBG_HDR dbghdr;
   AMX_DBG_LINE dbgline;
@@ -1154,10 +1176,10 @@ static void append_dbginfo(FILE *fout)
   char symname[2*sNAMEMAX+16];
   int16_t id1,id2;
   ucell address;
+  uint64_t debugsize=sizeof dbghdr;
 
   /* header with general information */
   memset(&dbghdr, 0, sizeof dbghdr);
-  dbghdr.size=sizeof dbghdr;
   dbghdr.magic=AMX_DBG_MAGIC;
   dbghdr.file_version=CUR_FILE_VERSION;
   dbghdr.amx_version=MIN_AMX_VERSION;
@@ -1176,8 +1198,10 @@ static void append_dbginfo(FILE *fout)
       if (codeidx!=previdx) {
         if (prevstr!=NULL) {
           assert(prevname!=NULL);
+          if (dbghdr.files==INT16_MAX)
+            return FALSE;
           dbghdr.files++;
-          dbghdr.size+=sizeof(AMX_DBG_FILE)+strlen(prevname);
+          debugsize+=sizeof(AMX_DBG_FILE)+strlen(prevname);
         } /* if */
         previdx=codeidx;
       } /* if */
@@ -1187,8 +1211,10 @@ static void append_dbginfo(FILE *fout)
   } /* for */
   if (prevstr!=NULL) {
     assert(prevname!=NULL);
+    if (dbghdr.files==INT16_MAX)
+      return FALSE;
     dbghdr.files++;
-    dbghdr.size+=sizeof(AMX_DBG_FILE)+strlen(prevname);
+    debugsize+=sizeof(AMX_DBG_FILE)+strlen(prevname);
   } /* if */
 
   /* line number table */
@@ -1196,8 +1222,10 @@ static void append_dbginfo(FILE *fout)
     assert(str!=NULL);
     assert(str[0]!='\0' && str[1]==':');
     if (str[0]=='L') {
+      if (dbghdr.lines==INT16_MAX)
+        return FALSE;
       dbghdr.lines++;
-      dbghdr.size+=sizeof(AMX_DBG_LINE);
+      debugsize+=sizeof(AMX_DBG_LINE);
     } /* if */
   } /* for */
 
@@ -1206,40 +1234,52 @@ static void append_dbginfo(FILE *fout)
     assert(str!=NULL);
     assert(str[0]!='\0' && str[1]==':');
     if (str[0]=='S') {
+      if (dbghdr.symbols==INT16_MAX)
+        return FALSE;
       dbghdr.symbols++;
       name=skipwhitespace(strchr(str+2,':')+1);
       assert(name!=NULL);
       str=strchr(name,' ');
       assert(str!=NULL);
       assert((int)(str-name)<sizeof symname);
-      dbghdr.size+=sizeof(AMX_DBG_SYMBOL)+(str-name);
+      debugsize+=sizeof(AMX_DBG_SYMBOL)+(str-name);
       if ((prevstr=strchr(name,'['))!=NULL)
         while ((prevstr=strchr(prevstr+1,':'))!=NULL)
-          dbghdr.size+=sizeof(AMX_DBG_SYMDIM);
+          debugsize+=sizeof(AMX_DBG_SYMDIM);
     } /* if */
   } /* for */
 
   /* tag table */
   for (constptr=tagname_tab.first; constptr!=NULL; constptr=constptr->next) {
     assert(strlen(constptr->name)>0);
+    if (dbghdr.tags==INT16_MAX)
+      return FALSE;
     dbghdr.tags++;
-    dbghdr.size+=sizeof(AMX_DBG_TAG)+strlen(constptr->name);
+    debugsize+=sizeof(AMX_DBG_TAG)+strlen(constptr->name);
   } /* for */
 
   /* automaton table */
   for (constptr=sc_automaton_tab.first; constptr!=NULL; constptr=constptr->next) {
     assert(constptr->index==0 && strlen(constptr->name)==0 || strlen(constptr->name)>0);
+    if (dbghdr.automatons==INT16_MAX)
+      return FALSE;
     dbghdr.automatons++;
-    dbghdr.size+=sizeof(AMX_DBG_MACHINE)+strlen(constptr->name);
+    debugsize+=sizeof(AMX_DBG_MACHINE)+strlen(constptr->name);
   } /* for */
 
   /* state table */
   for (constptr=sc_state_tab.first; constptr!=NULL; constptr=constptr->next) {
     assert(strlen(constptr->name)>0);
+    if (dbghdr.states==INT16_MAX)
+      return FALSE;
     dbghdr.states++;
-    dbghdr.size+=sizeof(AMX_DBG_STATE)+strlen(constptr->name);
+    debugsize+=sizeof(AMX_DBG_STATE)+strlen(constptr->name);
   } /* for */
 
+
+  if (debugsize>INT32_MAX)
+    return FALSE;
+  dbghdr.size=(int32_t)debugsize;
 
   /* pass 2: generate the tables */
   #if BYTE_ORDER==BIG_ENDIAN
@@ -1393,4 +1433,5 @@ static void append_dbginfo(FILE *fout)
   } /* for */
 
   delete_dbgstringtable();
+  return TRUE;
 }
