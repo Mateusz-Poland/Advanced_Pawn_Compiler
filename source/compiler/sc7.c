@@ -1396,6 +1396,21 @@ SC_FUNC void stgwrite(const char *st)
   PC_PROFILE_END(generate,st_len);
 }
 
+/* Insert a complete instruction before staged code that depends on it. */
+SC_FUNC void stginsert(int index,const char *line)
+{
+  int length=(int)strlen(line)+1;
+  assert(staging && index>=0 && index<=stgidx);
+  assert(length>1 && line[length-2]=='\n');
+  CHECK_STGBUFFER(stgidx+length);
+  memmove(stgbuf+index+length,stgbuf+index,stgidx-index);
+  memcpy(stgbuf+index,line,length);
+  stgidx+=length;
+  stglen+=length-1;
+  if (emit_stgbuf_idx>=index)
+    emit_stgbuf_idx+=length;
+}
+
 /*  stgout
  *
  *  Writes the staging buffer to the output file via stgstring() (for

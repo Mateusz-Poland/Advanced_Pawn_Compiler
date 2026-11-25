@@ -162,7 +162,7 @@ main() { return 0; }
 new invalid[][2];
 main() { return invalid[0][0]; }
 "@)
-[void](Invoke-PawnCase -Name 'upstream-local-self-init' -ExpectedError 'error 017' -Source 'main() { new self = self; return self; }')
+[void](Invoke-PawnCase -Name 'upstream-local-self-init' -ExpectedError 'error 095' -Source 'main() { new self = self; return self; }')
 [void](Invoke-PawnCase -Name 'upstream-skipped-directive' -Source @"
 #if 0
 #unknown_directive "literal"
@@ -256,6 +256,143 @@ foreach ($n in 'a','b') {
 main() { return APC_CHOICE; }
 "@)
 
+
+$mapLeft = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'district-a')
+$mapRight = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'district-b')
+foreach ($district in @(@($mapLeft, 11), @($mapRight, 22))) {
+    [IO.File]::WriteAllText((Join-Path $district[0].FullName 'entry.inc'), '#include "objects"')
+    [IO.File]::WriteAllText((Join-Path $district[0].FullName 'objects.inc'), "PlaceObject($($district[1]));")
+}
+$mapping = Invoke-PawnCase -Name 'include-mapping-distinct-files' -Flags @('-Z+','-d0', "-D$($scratch.FullName)") -Source @'
+native PlaceObject(id);
+main() {
+    #include "district-a/entry.inc"
+    #include "district-b/entry.inc"
+    #include "district-a/./OBJECTS.INC"
+    return 0;
+}
+'@
+$inlineMapping = Invoke-PawnCase -Name 'include-mapping-inline-reference' -Flags @('-Z+', '-d0') -Source @'
+native PlaceObject(id);
+main() {
+    PlaceObject(11);
+    PlaceObject(22);
+    return 0;
+}
+'@
+if ((Get-FileHash -LiteralPath $mapping.Amx).Hash -ne (Get-FileHash -LiteralPath $inlineMapping.Amx).Hash) {
+    throw 'Mapping AMX differs from the same object calls written inline.'
+}
+
+[IO.File]::WriteAllText((Join-Path $scratch.FullName 'objects.inc'), '#error picked the working-directory file')
+[void](Invoke-PawnCase -Name 'include-relative-prefers-including-directory' -Flags @('-Z-', "-D$($scratch.FullName)") -Source @'
+native PlaceObject(id);
+main() {
+    #include "district-a/entry.inc"
+    return 0;
+}
+'@)
+[void](Invoke-PawnCase -Name 'include-path-too-long' -Flags ("-i" + ("x" * 260)) -Source 'main() { return 0; }' -ExpectedError 'fatal error 109')
+
+[IO.File]::WriteAllText((Join-Path $include.FullName 'conditional_end.inc'), "#if 1"+[char]10+'#endinput')
+[IO.File]::WriteAllText((Join-Path $include.FullName 'conditional_bad.inc'), '#else')
+[IO.File]::WriteAllText((Join-Path $include.FullName 'conditional_open.inc'), '#if 1')
+[void](Invoke-PawnCase -Name 'include-endinput-keeps-parent-condition' -Flags @('-Z-', "-i$($include.FullName)") -Source @'
+#if 1
+#include <conditional_end>
+#else
+#error include changed its parent condition
+#endif
+main() { return 42; }
+'@)
+[void](Invoke-PawnCase -Name 'include-cannot-close-parent-condition' -Flags @('-Z+', "-i$($include.FullName)") -ExpectedError 'conditional_bad\.inc\(1\) : error 026' -Source @'
+#if 1
+#include <conditional_bad>
+#endif
+main() { return 42; }
+'@)
+[void](Invoke-PawnCase -Name 'include-reports-open-condition-in-strict-mode' -Flags @('-Z-', "-i$($include.FullName)") -ExpectedError 'conditional_open\.inc\(\d+\) : error 001' -Source @'
+#include <conditional_open>
+main() { return 42; }
+'@)
+
+$euro = [char]::ConvertFromUtf32(8364)
+$emoji = [char]::ConvertFromUtf32(128512)
+[IO.File]::WriteAllLines((Join-Path $include.FullName 'bom.inc'), @(
+    '#define APC_BOM 42'
+    "stock euro() { new value[] = ""$euro""; return value[0]; }"
+    "stock emoji() { new value[] = ""$emoji""; return value[0]; }"
+), [Text.UTF8Encoding]::new($true))
+$utf8 = Invoke-PawnCase -Name 'include-consumes-entire-utf8-bom' -Flags @('-d0', "-i$($include.FullName)") -Source @'
+#include <bom>
+#if !defined APC_BOM || APC_BOM != 42
+#error UTF-8 include was not read
+#endif
+main() { return APC_BOM + euro() + emoji(); }
+'@
+$utf8Reference = Invoke-PawnCase -Name 'include-utf8-cell-reference' -Flags '-d0' -Source @'
+stock euro() { new value[] = {8364, 0}; return value[0]; }
+stock emoji() { new value[] = {128512, 0}; return value[0]; }
+main() { return 42 + euro() + emoji(); }
+'@
+if ((Get-FileHash -LiteralPath $utf8.Amx).Hash -ne (Get-FileHash -LiteralPath $utf8Reference.Amx).Hash) {
+    throw 'UTF-8 include did not emit the expected Unicode code points.'
+}
+[IO.File]::WriteAllText((Join-Path $include.FullName 'reparse.inc'), 'stock marker() { return 42; }')
+[void](Invoke-PawnCase -Name 'include-does-not-overwrite-start-position' -Flags @('-s1', "-i$($include.FullName)") -Source @'
+#error -s1 should skip this line on every pass
+#include <reparse>
+main() { return marker(); }
+'@)
+[void](Invoke-PawnCase -Name 'include-restores-initial-compat-mode-each-pass' -Flags @('-Z-', "-i$($include.FullName)") -Source @'
+#if __compat
+#error compatibility leaked from the previous pass
+#endif
+#include <reparse>
+main() { return marker(); }
+#pragma compat 1
+'@)
+
+[IO.File]::WriteAllText((Join-Path $include.FullName 'expression.inc'), '1)')
+[void](Invoke-PawnCase -Name 'include-inside-test-expression' -Flags @('-Z-', '-;+', "-i$($include.FullName)") -Source @'
+main() {
+    if (
+        #include <expression>
+        return 42;
+    return 0;
+}
+'@)
+
+[IO.File]::WriteAllText((Join-Path $include.FullName 'repeatable.inc'), @'
+#if !defined APC_FIRST_COPY
+#define APC_FIRST_COPY 20
+#else
+#define APC_SECOND_COPY 22
+#endif
+'@)
+[void](Invoke-PawnCase -Name 'include-legacy-undef-allows-reinclude' -Flags @('-Z+', "-i$($include.FullName)") -Source @'
+#include <repeatable>
+#undef _inc_repeatable
+#include <repeatable>
+main() { return APC_FIRST_COPY + APC_SECOND_COPY; }
+'@)
+[void](Invoke-PawnCase -Name 'include-noncompat-allows-reinclude' -Flags @('-Z-', "-i$($include.FullName)") -Source @'
+#include <repeatable>
+#include <repeatable>
+main() { return APC_FIRST_COPY + APC_SECOND_COPY; }
+'@)
+[void](Invoke-PawnCase -Name 'include-absolute-and-legacy-aliases' -Flags @('-Z+', "-i$($include.FullName)") -Source @"
+#include <apc_bare>
+#include <$($include.FullName)/./apc_bare.inc>
+#include <apc_bare.inc>
+#include <APC_BARE>
+main() { return APC_BARE; }
+"@)
+[void](Invoke-PawnCase -Name 'include-empty-name' -ExpectedError 'error 037' -Source @'
+#tryinclude <>
+main() { return 42; }
+'@)
+
 $retrySource = [Text.StringBuilder]::new()
 [void]$retrySource.AppendLine('new cells[4800] = {')
 for ($i=0; $i -lt 4800; $i+=12) {
@@ -331,5 +468,24 @@ for ($i = 0; $i -lt $count; $i++) {
         throw "Bad AMX public entry $i (address $address, name offset $name)."
     }
 }
+
+$initializerReferences = @'
+native receive(&first, second);
+stock update(&value) {
+    value = 4;
+    return value;
+}
+main() {
+    new result = receive(.first = (result), .second = update(result));
+    new pointer = __addressof(pointer);
+    return result + pointer;
+}
+'@
+[void](Invoke-PawnCase -Name 'initializer-references-strict' -Source $initializerReferences -Flags @('-O2','-Z-'))
+[void](Invoke-PawnCase -Name 'initializer-references-compat' -Source $initializerReferences -Flags @('-O2','-Z+'))
+[void](Invoke-PawnCase -Name 'initializer-read' -Source 'main() { new n = n + 1; return n; }' -ExpectedError 'error 095:')
+[void](Invoke-PawnCase -Name 'initializer-argument-by-value' -Source 'native check(n); main() { new n = check(n); return n; }' -ExpectedError 'error 095:')
+[void](Invoke-PawnCase -Name 'initializer-assignment' -Source 'main() { new n = (n = 3); return n; }' -ExpectedError 'error 096:')
+[void](Invoke-PawnCase -Name 'initializer-unknown-symbol' -Source 'main() { new n = missing; return n; }' -ExpectedError 'error 017:')
 
 Write-Output "APC regressions passed. Fixtures and AMX files are in $($scratch.FullName)"

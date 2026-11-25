@@ -325,13 +325,12 @@ void pc_closesrc(void *handle)
 }
 
 /* pc_resetsrc()
- * "position" may only hold a pointer that was previously obtained from
- * pc_getpossrc()
+ * "position" points to a position saved by pc_getpossrc().
  */
-void pc_resetsrc(void *handle,void *position)
+void pc_resetsrc(void *handle,fpos_t *position)
 {
   assert(handle!=NULL);
-  fsetpos((FILE*)handle,(fpos_t *)position);
+  fsetpos((FILE*)handle,position);
 }
 
 /* pc_readsrc()
@@ -356,12 +355,9 @@ int pc_writesrc(void *handle,unsigned char *source)
   return fputs((char*)source,(FILE*)handle) >= 0;
 }
 
-void *pc_getpossrc(void *handle)
+void pc_getpossrc(void *handle,fpos_t *position)
 {
-  static fpos_t lastpos;  /* may need to have a LIFO stack of such positions */
-
-  fgetpos((FILE*)handle,&lastpos);
-  return &lastpos;
+  fgetpos((FILE*)handle,position);
 }
 
 int pc_eofsrc(void *handle)
@@ -536,6 +532,38 @@ static void pc_profile_report(void)
 }
 #endif
 
+static void include_prefix(char *name)
+{
+  if (strcmp(name,sDEF_PREFIX)==0)
+    plungefile(name,FALSE,TRUE);
+  else if (name[0]!='\0' && !plungequalifiedfile(name))
+    error(100,name);
+}
+
+static void restart_input(const char *name,fpos_t *position,int line,int compat)
+{
+  symbol *mode;
+
+  if (strcmp(inpfname,name)!=0) {
+    char *path=duplicatestring(name);
+    if (path==NULL)
+      error(103);
+    free(inpfname);
+    inpfname=path;
+  }
+  pc_compat=compat;
+  mode=findconst("__compat",NULL);
+  if (mode!=NULL)
+    mode->addr=compat;
+  else
+    add_builtin_constant("__compat",compat,sGLOBAL,0);
+  lexinit();
+  inpf=inpf_org;
+  freading=TRUE;
+  pc_resetsrc(inpf,position);
+  fline=line;
+}
+
 int pc_compile(int argc, char *argv[])
 {
   int entry,i,jmpcode;
@@ -546,8 +574,8 @@ int pc_compile(int argc, char *argv[])
   FILE *volatile binf;
   FILE *volatile merged_source=NULL;
   char *volatile merged_name=NULL;
-  void *inpfmark;
-  int lcl_packstr,lcl_needsemicolon,lcl_tabsize;
+  fpos_t inpfmark;
+  int lcl_packstr,lcl_needsemicolon,lcl_tabsize,lcl_compat;
   #if !defined SC_LIGHT
     int hdrsize=0;
   #endif
@@ -601,6 +629,7 @@ int pc_compile(int argc, char *argv[])
   lcl_packstr=sc_packstr;
   lcl_needsemicolon=sc_needsemicolon;
   lcl_tabsize=sc_tabsize;
+  lcl_compat=pc_compat;
   #if !defined NO_CODEPAGE
     if (!cp_set(codepage))      /* set codepage */
       error(108);               /* codepage mapping file not found */
@@ -673,7 +702,7 @@ int pc_compile(int argc, char *argv[])
   sc_status=statFIRST;
   /* do the first pass through the file (or possibly two or more "first passes") */
   sc_parsenum=0;
-  inpfmark=pc_getpossrc(inpf_org);
+  pc_getpossrc(inpf_org,&inpfmark);
   do {
     /* reset "defined" flag of all functions and global variables */
     reduce_referrers(global_symbol_table());
@@ -688,23 +717,12 @@ int pc_compile(int argc, char *argv[])
     sc_needsemicolon=lcl_needsemicolon;
     sc_tabsize=lcl_tabsize;
     errorset(sRESET,0);
-    /* reset the source file */
-    inpf=inpf_org;
-    freading=TRUE;
-    pc_resetsrc(inpf,inpfmark); /* reset file position */
-    fline=skipinput;            /* reset line number */
+    restart_input(merged_name!=NULL ? merged_name : get_sourcefile(0),&inpfmark,skipinput,lcl_compat);
     sc_reparse=FALSE;           /* assume no extra passes */
     sc_status=statFIRST;        /* resetglobals() resets it to IDLE */
     setstringconstants();
     setfileconst(inpfname);
-    if (strlen(incfname)>0) {
-      if (strcmp(incfname,sDEF_PREFIX)==0) {
-        plungefile(incfname,FALSE,TRUE);    /* parse "default.inc" */
-      } else {
-        if (!plungequalifiedfile(incfname)) /* parse "prefix" include file */
-          error(100,incfname);          /* cannot read from ... (fatal error) */
-      } /* if */
-    } /* if */
+    include_prefix(incfname);
     preprocess();                       /* fetch first line */
     parse();                            /* process all input */
     sc_parsenum++;
@@ -750,12 +768,7 @@ int pc_compile(int argc, char *argv[])
   sc_needsemicolon=lcl_needsemicolon;
   sc_tabsize=lcl_tabsize;
   errorset(sRESET,0);
-  /* reset the source file */
-  inpf=inpf_org;
-  freading=TRUE;
-  pc_resetsrc(inpf,inpfmark);   /* reset file position */
-  fline=skipinput;              /* reset line number */
-  lexinit();                    /* clear internal flags of lex() */
+  restart_input(merged_name!=NULL ? merged_name : get_sourcefile(0),&inpfmark,skipinput,lcl_compat);
   sc_status=sc_listing ? statSECOND : statWRITE;
   /* write starting options (from the command line or the configuration file) */
   if (sc_listing) {
@@ -776,12 +789,7 @@ int pc_compile(int argc, char *argv[])
     writeleader(global_symbol_table());
   setfileconst(inpfname);
   insert_dbgfile(inpfname);
-  if (strlen(incfname)>0) {
-    if (strcmp(incfname,sDEF_PREFIX)==0)
-      plungefile(incfname,FALSE,TRUE);  /* parse "default.inc" (again) */
-    else
-      plungequalifiedfile(incfname);    /* parse implicit include file (again) */
-  } /* if */
+  include_prefix(incfname);
   preprocess();                         /* fetch first line */
   parse();                              /* process all input */
   if (sc_listing)
@@ -795,6 +803,7 @@ int pc_compile(int argc, char *argv[])
     error(13);                  /* no entry point (no public functions) */
 
 cleanup:
+  clear_include_stack();
   if (inpf!=NULL) {             /* main source file is not closed, do it now */
     pc_closesrc(inpf);
     if (inpf==inpf_org)
@@ -870,7 +879,6 @@ cleanup:
     free(litq);
   clear_asm_index();
   stgbuffer_cleanup();
-  clearstk();
   assert(jmpcode!=0 || loctab.next==NULL);/* on normal flow, local symbols
                                            * should already have been deleted */
   delete_symbols(&loctab,0,TRUE,TRUE);    /* delete local variables if not yet
@@ -1017,6 +1025,8 @@ static void initglobals(void)
   sc_debug=sCHKBOUNDS;   /* by default: bounds checking+assertions */
   pc_optimize=sOPTIMIZE_NOMACRO;
   sc_packstr=FALSE;      /* strings are unpacked by default */
+  pc_compat=FALSE;
+  sc_is_utf8=FALSE;
   #if AMX_COMPACTMARGIN > 2
     sc_compress=TRUE;    /* compress output bytecodes */
   #else
@@ -1216,17 +1226,21 @@ static void parseoptions(int argc,char **argv,char *oname,char *ename,char *pnam
           hwndFinish=(HWND)0;
         break;
 #endif
-      case 'i':
-        strlcpy(str,option_value(ptr),sizeof str);  /* set name of include directory */
-        i=strlen(str);
-        if (i>0) {
-          if (str[i-1]!=DIRSEP_CHAR) {
-            str[i]=DIRSEP_CHAR;
-            str[i+1]='\0';
-          } /* if */
+      case 'i': {
+        const char *directory=option_value(ptr);
+        size_t length=strlen(directory);
+        if (length>0) {
+          int add_separator=directory[length-1]!=DIRSEP_CHAR;
+          if (length+add_separator>=sizeof str)
+            error(109,directory);
+          memcpy(str,directory,length);
+          if (add_separator)
+            str[length++]=DIRSEP_CHAR;
+          str[length]='\0';
           insert_path(str);
-        } /* if */
+        }
         break;
+      }
       case 'l':
         if (*(ptr+1)!='\0')
           about();
@@ -1242,8 +1256,8 @@ static void parseoptions(int argc,char **argv,char *oname,char *ename,char *pnam
           about();
         break;
       case 'p':
-        if (pname)
-          strlcpy(pname,option_value(ptr),_MAX_PATH); /* set name of implicit include file */
+        if (pname && strlcpy(pname,option_value(ptr),_MAX_PATH)>=_MAX_PATH)
+          error(109,option_value(ptr));
         break;
       case 'R':
         pc_recursion=toggle_option(ptr,pc_recursion);
@@ -2468,10 +2482,12 @@ static int declloc(int fstatic)
         int ctag = tag;         /* set to "tag" by default */
         int explicit_init=FALSE;/* is the variable explicitly initialized? */
         if (matchtoken('=')) {
-          sym->usage &= ~uDEFINE;   /* temporarily mark the variable as undefined to prevent
-                                     * possible self-assignment through its initialization expression */
+          int init_start=stgidx;
+          sym->usage|=uINITIALIZING;
           doexpr(FALSE,FALSE,FALSE,FALSE,&ctag,NULL,TRUE);
-          sym->usage |= uDEFINE;
+          if ((sym->usage & uINITADDRESS)!=0)
+            zero_local_at(init_start,sym);
+          sym->usage &= ~(uINITIALIZING | uINITADDRESS);
           explicit_init=TRUE;
         } else {
           ldconst(0,sPRI);      /* uninitialized variable, set to zero */
@@ -5771,6 +5787,7 @@ static int test(int label,int parens,int invert)
   cell constval;
   symbol *sym;
   int localstaging=FALSE;
+  short saved_intest;
 
   if (!staging) {
     stgset(TRUE);               /* start staging */
@@ -5781,7 +5798,7 @@ static int test(int label,int parens,int invert)
     #endif
   } /* if */
 
-  PUSHSTK_I(sc_intest);
+  saved_intest=sc_intest;
   sc_intest=TRUE;
   endtok=0;
   if (parens!=TEST_PLAIN) {
@@ -5808,7 +5825,7 @@ static int test(int label,int parens,int invert)
   } /* if */
   if (ident==iCONSTEXPR) {      /* constant expression */
     int testtype=0;
-    sc_intest=(short)POPSTK_I();/* restore stack */
+    sc_intest=saved_intest;
     stgdel(index,cidx);
     if (constval) {             /* code always executed */
       error(206);               /* redundant test: always non-zero */
@@ -5831,7 +5848,7 @@ static int test(int label,int parens,int invert)
   else
     jmp_eq0(label);             /* jump to label if false (equal to 0) */
   markexpr(sEXPR,NULL,0);       /* end expression (give optimizer a chance) */
-  sc_intest=(short)POPSTK_I();  /* double typecast to avoid warning with Microsoft C */
+  sc_intest=saved_intest;
   if (localstaging) {
     stgout(0);                  /* output queue from the very beginning (see
                                  * assert() when localstaging is set to TRUE) */
@@ -6078,6 +6095,7 @@ static void doswitch(void)
 {
   int lbl_table,lbl_exit,lbl_case;
   int swdefault,casecount,i;
+  short saved_allowtags;
   int tok,endtok;
   cell val;
   char *str;
@@ -6111,7 +6129,7 @@ static void doswitch(void)
       if (swdefault!=FALSE)
         error(15);        /* "default" case must be last in switch statement */
       lbl_case=getlabel();
-      PUSHSTK_I(sc_allowtags);
+      saved_allowtags=sc_allowtags;
       sc_allowtags=FALSE; /* do not allow tagnames here */
       do {
         /* ??? enforce/document that, in a switch, a statement cannot start
@@ -6137,7 +6155,7 @@ static void doswitch(void)
         }
       } while (matchtoken(','));
       needtoken(':');                   /* ':' ends the case */
-      sc_allowtags=(short)POPSTK_I();   /* reset */
+      sc_allowtags=saved_allowtags;
       setlabel(lbl_case);
       statement(NULL,FALSE);
       jumplabel(lbl_exit);
@@ -6310,6 +6328,10 @@ fetchtok:
       sym=findglb(str,sSTATEVAR);
     if (sym==NULL || (sym->ident!=iFUNCTN && sym->ident!=iREFFUNC && (sym->usage & uDEFINE)==0)) {
       error(17,str);    /* undefined symbol */
+      return FALSE;
+    } /* if */
+    if ((sym->usage & uINITIALIZING)!=0) {
+      error(95,str);
       return FALSE;
     } /* if */
     if (sym->ident==iLABEL) {

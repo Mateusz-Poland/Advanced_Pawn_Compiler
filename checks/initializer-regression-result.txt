@@ -1,0 +1,1 @@
+APC regressions passed. Fixtures and AMX files are in C:\Users\guson\Documents\Codex\2026-11-24\apc-3-11-advanced-pawn-compiler\work\sfs-initref\initializer-regression\580c13c13224421bbb0de16d029c3243
