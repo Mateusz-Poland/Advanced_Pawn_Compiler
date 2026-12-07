@@ -23,6 +23,7 @@
  *  Version: $Id: sc1.c 3664 2006-11-08 12:09:25Z thiadmer $
  */
 #include <assert.h>
+#include <errno.h>
 #include <ctype.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -91,6 +92,7 @@ static void declglb(char *firstname,int firsttag,int fpublic,int fstatic,
                     int stock,int fconst);
 static int declloc(int fstatic);
 static void decl_const(int table);
+static symbol *add_scoped_constant(char *name,cell val,int vclass,int tag,int fstatic);
 static void decl_enum(int table,int fstatic);
 static cell needsub(int *tag,constvalue_root **enumroot);
 static void initials(int ident,int tag,cell *size,int dim[],int numdim,
@@ -1290,9 +1292,19 @@ static void parseoptions(int argc,char **argv,char *oname,char *ename,char *pnam
         else
           about();
         break;
-      case 's':
-        skipinput=atoi(option_value(ptr));
+      case 's': {
+        const char *value=option_value(ptr);
+        char *end;
+        long lines;
+        errno=0;
+        lines=strtol(value,&end,10);
+        if (end==value || *end!='\0' || errno==ERANGE || lines<0 || lines>INT_MAX) {
+          about();
+          break;
+        }
+        skipinput=(int)lines;
         break;
+      }
       case 't':
         i=atoi(option_value(ptr));
         if (i>0)
@@ -2964,8 +2976,8 @@ static cell needsub(int *tag,constvalue_root **enumroot)
     return 0;               /* zero size (like "char msg[]") */
 
   constexpr(&val,tag,&sym); /* get value (must be constant expression) */
-  if (val<0) {
-    error(9);               /* negative array size is invalid; assumed zero */
+  if (val<0 || (val==0 && !pc_compat)) {
+    error(9);               /* empty brackets alone request size inference */
     val=0;
   } /* if */
   needtoken(']');
@@ -2993,6 +3005,7 @@ static void decl_const(int vclass)
   char *str;
   int tag,exprtag;
   int symbolline;
+  int fstatic=(vclass==sGLOBAL && matchtoken(tSTATIC));
   symbol *sym;
 
   insert_docstring_separator();         /* see comment in newfunc() */
@@ -3006,7 +3019,7 @@ static void decl_const(int vclass)
     constexpr(&val,&exprtag,NULL);      /* get value */
     /* add_constant() checks for duplicate definitions */
     check_tagmismatch(tag,exprtag,FALSE,symbolline);
-    sym=add_constant(constname,val,vclass,tag);
+    sym=add_scoped_constant(constname,val,vclass,tag,fstatic);
     if (sym!=NULL)
       sc_attachdocumentation(sym);/* attach any documenation to the constant */
   } while (matchtoken(',')); /* enddo */   /* more? */
@@ -5382,16 +5395,26 @@ SC_FUNC void delete_consttable(constvalue_root *table)
  */
 SC_FUNC symbol *add_constant(char *name,cell val,int vclass,int tag)
 {
+  return add_scoped_constant(name,val,vclass,tag,-1);
+}
+
+static symbol *add_scoped_constant(char *name,cell val,int vclass,int tag,int fstatic)
+{
   symbol *sym;
 
   /* Test whether a global or local symbol with the same name exists. Since
    * constants are stored in the symbols table, this also finds previously
    * defind constants. */
   sym=findglb(name,sSTATEVAR);
-  if (sym==NULL)
+  if (sym==NULL && fstatic!=TRUE)
     sym=findloc(name);
   if (sym!=NULL) {
     int redef=0;
+    if (vclass==sGLOBAL && fstatic>=0 && sym->ident==iCONSTEXPR
+        && (sym->fnumber>=0)!=fstatic) {
+      error(21,name);           /* different linkage in this source file */
+      return NULL;
+    }
     if (sym->ident!=iCONSTEXPR)
       redef=1;                  /* redefinition a function/variable to a constant is not allowed */
     if ((sym->usage & uENUMFIELD)!=0) {
@@ -5432,6 +5455,8 @@ SC_FUNC symbol *add_constant(char *name,cell val,int vclass,int tag)
 redef_enumfield:
   sym=addsym(name,val,iCONSTEXPR,vclass,tag,uDEFINE);
   assert(sym!=NULL);            /* fatal error 103 must be given on error */
+  if (fstatic==TRUE)
+    sym->fnumber=fcurrent;
   return sym;
 }
 
@@ -6954,6 +6979,56 @@ static void SC_FASTCALL emit_do_pushn_s_adr(char *name)
   } /* if */
 }
 
+/* Lower universal loads to the existing AMX instruction set. */
+static void SC_FASTCALL emit_do_load_u(char *name)
+{
+  int index,ident,alt=(strcmp(name,"load.u.alt")==0);
+  cell code,val;
+  symbol *sym=NULL;
+  emit_outval operand;
+
+  if (!staging) {
+    error(10);
+    return;
+  }
+  stgget(&index,&code);
+  errorset(sEXPRMARK,0);
+  ident=expression(&val,NULL,&sym,TRUE);
+  errorset(sEXPRRELEASE,0);
+  operand.type=eotNUMBER;
+  switch (ident) {
+  case iCONSTEXPR:
+    stgdel(index,code);
+    operand.value.ucell=(ucell)val;
+    if (val==0)
+      outinstr(alt ? "zero.alt" : "zero.pri",NULL,0);
+    else
+      outinstr(alt ? "const.alt" : "const.pri",&operand,1);
+    break;
+  case iVARIABLE:
+  case iREFERENCE:
+    if (sym==NULL)
+      break;
+    stgdel(index,code);
+    operand.value.ucell=(ucell)sym->addr;
+    if (ident==iREFERENCE)
+      outinstr(alt ? "lref.s.alt" : "lref.s.pri",&operand,1);
+    else if (sym->vclass==sLOCAL)
+      outinstr(alt ? "load.s.alt" : "load.s.pri",&operand,1);
+    else
+      outinstr(alt ? "load.alt" : "load.pri",&operand,1);
+    break;
+  case iARRAY:
+  case iREFARRAY:
+    error(33,sym!=NULL ? sym->name : "-unknown-");
+    break;
+  default:
+    if (alt)
+      outinstr("move.alt",NULL,0);
+    break;
+  }
+}
+
 static EMIT_OPCODE emit_opcodelist[] = {
   {  0, NULL,         emit_noop },
   { 78, "add",        emit_parm0 },
@@ -7022,6 +7097,8 @@ static EMIT_OPCODE emit_opcodelist[] = {
   {  4, "load.s.alt", emit_parm1_local },
   {155, "load.s.both",emit_do_load_s_both },
   {  3, "load.s.pri", emit_parm1_local },
+  {  0, "load.u.alt", emit_do_load_u },
+  {  0, "load.u.pri", emit_do_load_u },
   { 10, "lodb.i",     emit_do_lodb_strb },
   {  6, "lref.alt",   emit_parm1_data },
   {  5, "lref.pri",   emit_parm1_data },
@@ -7111,7 +7188,7 @@ static EMIT_OPCODE emit_opcodelist[] = {
   { 92, "zero.s",     emit_parm1_local },
 };
 
-static int emit_findopcode(const char *instr,int maxlen)
+static int emit_findopcode(const char *instr)
 {
   int low,high,mid,cmp;
 
@@ -7160,7 +7237,7 @@ SC_FUNC void emit_parse_line(void)
     name[i]='\0';
 
     /* find the corresponding argument handler and call it */
-    i=emit_findopcode(name,i);
+    i=emit_findopcode(name);
     if (emit_opcodelist[i].name==NULL && *name!='\0')
       error(104,name); /* invalid assembler instruction */
     emit_opcodelist[i].func(name);

@@ -488,4 +488,46 @@ main() {
 [void](Invoke-PawnCase -Name 'initializer-assignment' -Source 'main() { new n = (n = 3); return n; }' -ExpectedError 'error 096:')
 [void](Invoke-PawnCase -Name 'initializer-unknown-symbol' -Source 'main() { new n = missing; return n; }' -ExpectedError 'error 017:')
 
+$scopeA = Join-Path $scratch.FullName 'scope_a.inc'
+$scopeB = Join-Path $scratch.FullName 'scope_b.inc'
+[IO.File]::WriteAllText($scopeA, "const static value = 6;`nstock get_a() { return value; }")
+[IO.File]::WriteAllText($scopeB, "const static value = 7;`nstock get_b() { return value; }")
+$scoped = Invoke-PawnCase -Name 'file-scoped-constants' -Flags '-d0' -Source @"
+#include "$($scopeA.Replace('\','/'))"
+#include "$($scopeB.Replace('\','/'))"
+main() { return get_a() * get_b(); }
+"@
+[void](Invoke-PawnCase -Name 'file-scoped-constant-not-visible' -ExpectedError 'error 017:.*value' -Source @"
+#include "$($scopeA.Replace('\','/'))"
+main() { return value; }
+"@)
+[void](Invoke-PawnCase -Name 'explicit-zero-size-strict' -Flags '-Z-' -ExpectedError 'error 009:' -Source 'new a[0] = {42}; main() { return a[0]; }')
+[void](Invoke-PawnCase -Name 'explicit-zero-size-compat' -Flags '-Z+' -Source 'new a[0] = {42}; main() { return a[0]; }')
+
+$loadSource = @'
+main() {
+    new value = 42;
+    return __emit load.u.pri value;
+}
+'@
+foreach ($optimization in 1,2) {
+    $output = Invoke-PawnCase -Name "load-u-O$optimization" -Flags @("-O$optimization",'-d1','-C+') -Source $loadSource
+    $header = [IO.File]::ReadAllBytes($output.Amx)
+    $expected = 7 + $optimization
+    if ($header[6] -ne $expected -or $header[7] -ne $expected) {
+        throw "-O$optimization did not emit AMX $expected/$expected."
+    }
+}
+
+$variadicAssembly = Join-Path $scratch.FullName 'variadic-rvalue.asm'
+[void](Invoke-PawnCase -Name 'variadic-rvalue' -Output $variadicAssembly -Flags @('-a','-O0','-d0') -Source @'
+native inspect(...);
+new values[2];
+main() {
+    inspect(++values[1]);
+}
+'@)
+if ([IO.File]::ReadAllText($variadicAssembly) -notmatch '(?m)inc\.i[^\r\n]*\r?\n\s*load\.i[^\r\n]*\r?\n\s*heap 4') {
+    throw 'A computed variadic array cell must be copied to the heap.'
+}
 Write-Output "APC regressions passed. Fixtures and AMX files are in $($scratch.FullName)"

@@ -16,4 +16,3 @@ main()
     new selfAddr = __addressof(selfAddr);
     return viaScript == 21 && selfAddr != 0 ? viaNative : -6;
 }
-
