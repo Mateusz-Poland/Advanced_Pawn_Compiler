@@ -187,7 +187,7 @@ int AMXAPI dbg_LoadInfo(AMX_DBG *amxdbg, FILE *fp)
   #if BYTE_ORDER==BIG_ENDIAN
     dbg_Align32((uint32_t*)&amxhdr.size);
     dbg_Align16(&amxhdr.magic);
-    dbg_Align16(&dbghdr.flags);
+    dbg_Align16(&amxhdr.flags);
   #endif
   if (amxhdr.magic != AMX_MAGIC)
     return AMX_ERR_FORMAT;
@@ -210,7 +210,7 @@ int AMXAPI dbg_LoadInfo(AMX_DBG *amxdbg, FILE *fp)
     dbg_Align16(&dbghdr.automatons);
     dbg_Align16(&dbghdr.states);
   #endif
-  if (dbghdr.magic != AMX_DBG_MAGIC)
+  if (dbghdr.magic != AMX_DBG_MAGIC || dbghdr.size < (int32_t)sizeof dbghdr)
     return AMX_ERR_FORMAT;
 
   /* allocate all memory */
@@ -262,26 +262,37 @@ int AMXAPI dbg_LoadInfo(AMX_DBG *amxdbg, FILE *fp)
 
   /* line table */
   amxdbg->linetbl = (AMX_DBG_LINE*)ptr;
+  amxdbg->linecount=dbghdr.lines;
+  {
+    unsigned char *end=(unsigned char *)amxdbg->hdr+dbghdr.size;
+    if (ptr>end || (size_t)(end-ptr)/sizeof(*line)<amxdbg->linecount) {
+      dbg_FreeInfo(amxdbg);
+      return AMX_ERR_FORMAT;
+    }
+    ptr+=amxdbg->linecount*sizeof(*line);
+    /* CrashDetect pages: low word followed by complete 65536-line runs. */
+    while (amxdbg->linecount && dbghdr.symbols &&
+           (size_t)(end-ptr)/sizeof(*line)>=65536u) {
+      AMX_DBG_LINE next,prev;
+      line=(AMX_DBG_LINE *)ptr;
+      next=*line;
+      prev=*(line-1);
+      #if BYTE_ORDER==BIG_ENDIAN
+        dbg_AlignCell(&next.address);
+        dbg_AlignCell(&prev.address);
+      #endif
+      if ((cell)next.address<=(cell)prev.address)
+        break;
+      ptr+=65536u*sizeof(*line);
+      amxdbg->linecount+=65536u;
+    }
+  }
   #if BYTE_ORDER==BIG_ENDIAN
-    for (index = 0; index < dbghdr.lines; index++) {
+    for (index=0; index<amxdbg->linecount; index++) {
       dbg_AlignCell(&amxdbg->linetbl[index].address);
       dbg_Align32((uint32_t*)&amxdbg->linetbl[index].line);
-    } /* for */
+    }
   #endif
-  ptr += (uint16_t)dbghdr.lines * sizeof(AMX_DBG_LINE);
-
-  /* detect dbghdr.lines overflow */
-  while ((line = (AMX_DBG_LINE *)ptr)
-         && (cell)line->address > (cell)(line - 1)->address) {
-    #if BYTE_ORDER==BIG_ENDIAN
-      for (index = 0; index <= (uint32_t)(1u << 16) - 1; index++) {
-        dbg_AlignCell(&linetbl[index].address);
-        dbg_Align32((uint32_t*)&linetbl[index].line);
-        line++;
-      } /* for */
-    #endif
-    ptr += (uint32_t)(1u << 16) * sizeof(AMX_DBG_LINE);
-  } /* while */
 
   /* symbol table (plus index tags) */
   for (index = 0; index < dbghdr.symbols; index++) {
@@ -299,8 +310,10 @@ int AMXAPI dbg_LoadInfo(AMX_DBG *amxdbg, FILE *fp)
     ptr++;              /* skip '\0' too */
     for (dim = 0; dim < amxdbg->symboltbl[index]->dim; dim++) {
       symdim = (AMX_DBG_SYMDIM *)ptr;
-      dbg_Align16((uint16_t*)&symdim->tag);
-      dbg_AlignCell(&symdim->size);
+      #if BYTE_ORDER==BIG_ENDIAN
+        dbg_Align16((uint16_t*)&symdim->tag);
+        dbg_AlignCell(&symdim->size);
+      #endif
       ptr += sizeof(AMX_DBG_SYMDIM);
     } /* for */
   } /* for */
@@ -353,9 +366,17 @@ int AMXAPI dbg_LookupFile(AMX_DBG *amxdbg, ucell address, const char **filename)
   assert(amxdbg != NULL);
   assert(filename != NULL);
   *filename = NULL;
-  /* this is a simple linear look-up; a binary search would be possible too */
-  for (index = 0; index < amxdbg->hdr->files && amxdbg->filetbl[index]->address <= address; index++)
-    /* nothing */;
+  {
+    int upper=amxdbg->hdr->files;
+    index=0;
+    while (index<upper) {
+      int mid=index+(upper-index)/2;
+      if (amxdbg->filetbl[mid]->address<=address)
+        index=mid+1;
+      else
+        upper=mid;
+    }
+  }
   /* reset for overrun */
   if (--index < 0)
     return AMX_ERR_NOTFOUND;
@@ -371,9 +392,18 @@ int AMXAPI dbg_LookupLine(AMX_DBG *amxdbg, ucell address, long *line)
   assert(amxdbg != NULL);
   assert(line != NULL);
   *line = 0;
-  /* this is a simple linear look-up; a binary search would be possible too */
-  for (index = 0; index < amxdbg->hdr->lines && amxdbg->linetbl[index].address <= address; index++)
-    /* nothing */;
+  /* Upper bound: the last mapping wins for equal addresses. */
+  {
+    int upper=(int)amxdbg->linecount;
+    index=0;
+    while (index<upper) {
+      int mid=index+(upper-index)/2;
+      if (amxdbg->linetbl[mid].address<=address)
+        index=mid+1;
+      else
+        upper=mid;
+    }
+  }
   /* reset for overrun */
   if (--index < 0)
     return AMX_ERR_NOTFOUND;
@@ -483,14 +513,14 @@ int AMXAPI dbg_GetLineAddress(AMX_DBG *amxdbg, long line, const char *filename, 
     bottomaddr = amxdbg->filetbl[file]->address;
     topaddr = (file + 1 < amxdbg->hdr->files) ? amxdbg->filetbl[file+1]->address : (ucell)(cell)-1;
     /* go to the starting address in the line table */
-    while (index < amxdbg->hdr->lines && amxdbg->linetbl[index].address < bottomaddr)
+    while (index < amxdbg->linecount && amxdbg->linetbl[index].address < bottomaddr)
       index++;
     /* browse until the line is found or until the top address is exceeded */
-    while (index < amxdbg->hdr->lines
+    while (index < amxdbg->linecount
            && amxdbg->linetbl[index].line < line
            && amxdbg->linetbl[index].address < topaddr)
       index++;
-    if (index >= amxdbg->hdr->lines)
+    if (index >= amxdbg->linecount)
       return AMX_ERR_NOTFOUND;
     if (amxdbg->linetbl[index].line >= line)
       break;
@@ -502,7 +532,7 @@ int AMXAPI dbg_GetLineAddress(AMX_DBG *amxdbg, long line, const char *filename, 
   if (strcmp(amxdbg->filetbl[file]->name, filename) != 0)
     return AMX_ERR_NOTFOUND;
 
-  assert(index < amxdbg->hdr->lines);
+  assert(index < amxdbg->linecount);
   *address = amxdbg->linetbl[index].address;
   return AMX_ERR_NONE;
 }
@@ -546,10 +576,10 @@ int AMXAPI dbg_GetFunctionAddress(AMX_DBG *amxdbg, const char *funcname, const c
   /* now find the first line in the function where we can "break" on */
   assert(index < amxdbg->hdr->symbols);
   funcaddr = amxdbg->symboltbl[index]->address;
-  for (index = 0; index < amxdbg->hdr->lines && amxdbg->linetbl[index].address < funcaddr; index++)
+  for (index = 0; index < amxdbg->linecount && amxdbg->linetbl[index].address < funcaddr; index++)
     /* nothing */;
 
-  if (index >= amxdbg->hdr->lines)
+  if (index >= amxdbg->linecount)
     return AMX_ERR_NOTFOUND;
   *address = amxdbg->linetbl[index].address;
 

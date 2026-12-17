@@ -604,10 +604,11 @@ static void readline(unsigned char *line)
       } /* if */
       cont=FALSE;
       /* check whether a full line was read */
-      if (strchr((char*)line,'\n')==NULL && !pc_eofsrc(inpf))
+      ptr=(unsigned char*)strchr((char*)line,'\n');
+      if (ptr==NULL && !pc_eofsrc(inpf))
         error(75);      /* line too long */
       /* check if the next line must be concatenated to this line */
-      if ((ptr=(unsigned char*)strchr((char*)line,'\n'))==NULL)
+      if (ptr==NULL)
         ptr=(unsigned char*)strchr((char*)line,'\r');
       if (ptr!=NULL && ptr>line) {
         assert(*(ptr+1)=='\0'); /* '\n' or '\r' should be last in the string */
@@ -622,8 +623,11 @@ static void readline(unsigned char *line)
           *ptr='\0';    /* erase '\n' (and any trailing whitespace) */
         } /* if */
       } /* if */
-      num-=strlen((char*)line);
-      line+=strlen((char*)line);
+      if (cont) {
+        size_t used=strlen((char*)line);
+        num-=(int)used;
+        line+=used;
+      }
     } /* if */
     fline+=1;
     setlineconst(fline);
@@ -872,26 +876,6 @@ static int htoi(cell *val,const unsigned char *curptr)
     return (int)(ptr-curptr);
 }
 
-#if defined __GNUC__
-static double pow10(double value)
-{
-  double res=1.0;
-  while (value>=4) {
-    res*=10000.0;
-    value-=5;
-  } /* while */
-  while (value>=2) {
-    res*=100.0;
-    value-=2;
-  } /* while */
-  while (value>=1) {
-    res*=10.0;
-    value-=1;
-  } /* while */
-  return res;
-}
-#endif
-
 /*  ftoi
  *
  *  Attempts to interpret a numeric symbol as a rational number, either as
@@ -967,11 +951,7 @@ static int ftoi(cell *val,const unsigned char *curptr)
       exp=(exp*10)+(*ptr-'0');
       ptr++;
     } /* while */
-    #if defined __GNUC__
-      fmult=pow10(exp*sign);
-    #else
-      fmult=pow(10,exp*sign);
-    #endif
+    fmult=pow(10.0,exp*sign);
     fnum *= fmult;
     dnum *= (unsigned long)(fmult+0.5);
   } /* if */
@@ -984,7 +964,7 @@ static int ftoi(cell *val,const unsigned char *curptr)
     /* floating point */
     #if PAWN_CELL_SIZE==32
       float value=(float)fnum;
-      *val=*((cell *)&value);
+      memcpy(val,&value,sizeof value);
       #if !defined NDEBUG
         /* I assume that the C/C++ compiler stores "float" values in IEEE 754
          * format (as mandated in the ANSI standard). Test this assumption
@@ -1002,7 +982,7 @@ static int ftoi(cell *val,const unsigned char *curptr)
         }
       #endif
     #elif PAWN_CELL_SIZE==64
-      *val=*((cell *)&fnum);
+      memcpy(val,&fnum,sizeof fnum);
       #if !defined NDEBUG
         /* I assume that the C/C++ compiler stores "double" values in IEEE 754
          * format (as mandated in the ANSI standard).
@@ -2657,7 +2637,13 @@ SC_FUNC int matchtoken(int token)
   char *str;
   int tok;
 
-  tok=lex(&val,&str);
+  /* Repeated lookahead usually tests an already cached token. */
+  if (_pushed) {
+    tok=_lextok;
+    _pushed=FALSE;
+  } else {
+    tok=lex(&val,&str);
+  }
   if (tok==token || (token==tTERM && (tok==';' || tok==tENDEXPR))) {
     return 1;
   } else if (!sc_needsemicolon && token==tTERM && (_lexnewline || !freading)) {
@@ -2670,6 +2656,49 @@ SC_FUNC int matchtoken(int token)
     lexpush();
     return 0;
   } /* if */
+}
+
+/* Test a precedence group against one lookahead token. */
+SC_FUNC int matchop(const int *ops)
+{
+  cell val;
+  char *str;
+  int i;
+  if (!_pushed) {
+    lex(&val,&str);
+    _pushed=TRUE;
+  }
+  switch (_lextok) {
+  case ',': case ')': case ']': case ';': case '}':
+    return -1;
+  }
+  for (i=0; ops[i]; i++) {
+    if (ops[i]==_lextok) {
+      _pushed=FALSE;
+      return i;
+    }
+  }
+  return -1;
+}
+
+/* A delimiter after a numeric argument rules out an infix or postfix operator. */
+SC_FUNC int literal_arg(value *arg)
+{
+  const unsigned char *p;
+  if (!_pushed || (_lextok!=tNUMBER && _lextok!=tRATIONAL))
+    return FALSE;
+  p=lptr;
+  while (*p==' ' || *p=='\t')
+    p++;
+  if (*p!=',' && *p!=')')
+    return FALSE;
+  arg->sym=NULL;
+  arg->tag=_lextok==tRATIONAL ? sc_rationaltag : 0;
+  arg->constval=_lexval;
+  arg->ident=iCONSTEXPR;
+  arg->boolresult=FALSE;
+  _pushed=FALSE;
+  return TRUE;
 }
 
 /*  tokeninfo
@@ -2763,7 +2792,16 @@ static void chk_grow_litq(void)
   if (litidx>=litmax) {
     cell *p;
 
-    litmax+=sDEF_LITMAX;
+    /* Geometric growth avoids copying the literal pool every 10k cells. */
+    size_t maxcells=((size_t)-1)/sizeof(cell);
+    size_t next=(size_t)litmax+litmax/2;
+    if (maxcells>INT_MAX)
+      maxcells=INT_MAX;
+    if (next>maxcells)
+      next=maxcells;
+    if (next<=(size_t)litmax)
+      error(102,"literal table");
+    litmax=(int)next;
     p=(cell *)realloc(litq,litmax*sizeof(cell));
     if (p==NULL)
       error(102,"literal table");   /* literal table overflow (fatal error) */

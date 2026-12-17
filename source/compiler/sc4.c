@@ -1387,6 +1387,11 @@ SC_FUNC void jmp_eq0(int number)
 /* write a value in hexadecimal; optionally adds a newline */
 SC_FUNC void outval(cell val,int newline)
 {
+  if (sc_status==statFIRST) {
+    if (staging)
+      stgidx++;
+    return;
+  }
   stgwrite(itoh(val));
   if (newline)
     stgwrite("\n");

@@ -99,17 +99,11 @@ static void user_dec(void) {}
  */
 static int nextop(int *opidx,int *list)
 {
-  *opidx=0;
-  while (*list){
-    if (matchtoken(*list)){
-      sc_allowproccall=FALSE;
-      return TRUE;      /* found! */
-    } else {
-      list+=1;
-      *opidx+=1;
-    } /* if */
-  } /* while */
-  return FALSE;         /* entire list scanned, nothing found */
+  *opidx=matchop(list);
+  if (*opidx<0)
+    return FALSE;
+  sc_allowproccall=FALSE;
+  return TRUE;
 }
 
 SC_FUNC int check_userop(void (*oper)(void),int tag1,int tag2,int numparam,
@@ -465,11 +459,12 @@ static int plnge(int *opstr,int opoff,int (*hier)(value *lval),value *lval,
 {
   int lvalue,opidx;
   int count;
-  value lval2 = {0};
+  value lval2;
 
   lvalue=plnge1(hier,lval);
   if (nextop(&opidx,opstr)==0)
     return lvalue;              /* no operator in "opstr" found */
+  memset(&lval2,0,sizeof lval2);
   if (lvalue)
     rvalue(lval);
   count=0;
@@ -630,6 +625,8 @@ static void plnge2(void (*oper)(void),
       lval1->constval=calc(lval1->constval,oper,lval2->constval,&lval1->boolresult);
     } else {
       check_tagmismatch(lval1->tag,lval2->tag,FALSE,-1);
+      if ((oper==os_div || oper==os_mod) && lval2->ident==iCONSTEXPR && lval2->constval==0)
+        error(97);
       (*oper)();                /* do the (signed) operation */
       lval1->ident=iEXPRESSION;
     } /* if */
@@ -644,12 +641,15 @@ static cell flooreddiv(cell a,cell b,int return_remainder)
     error(29);
     return 0;
   } /* if */
-  /* first implement truncated division in a portable way */
-  #define IABS(a)       ((a)>=0 ? (a) : (-a))
-  q=IABS(a)/IABS(b);
-  if ((cell)(a ^ b)<0)
-    q=-q;               /* swap sign if either "a" or "b" is negative (but not both) */
-  r=a-q*b;              /* calculate the matching remainder */
+  /* C99 division truncates toward zero. Never negate the minimum cell.
+   * The only unrepresentable signed quotient is MIN / -1. */
+  if (b==-1 && (ucell)a==((ucell)1 << (sizeof(cell)*8-1))) {
+    if (!return_remainder)
+      error(98);
+    return 0;
+  }
+  q=a/b;
+  r=a%b;
   /* now "fiddle" with the values to get floored division */
   if (r!=0 && (cell)(r ^ b)<0) {
     q--;
@@ -2079,6 +2079,7 @@ static int nesting=0;
   int nargs=0;      /* number of arguments */
   int heapalloc=0;
   int namedparams=FALSE;
+  int defaults=0;
   value lval = {0};
   arginfo *arg;
   char arglist[sMAXARGS];
@@ -2135,6 +2136,12 @@ static int nesting=0;
   /* run through the arguments */
   arg=sym->dim.arglist;
   assert(arg!=NULL);
+  /* Record argument metadata only when a default expression consumes it. */
+  {
+    const arginfo *a;
+    for (a=arg; a->ident!=0 && a->ident!=iVARARGS; a++)
+      defaults|=a->hasdefault;
+  }
   stgmark(sSTARTREORDER);
   memset(arglist,ARG_UNHANDLED,sizeof arglist);
   if (matchparanthesis) {
@@ -2204,7 +2211,12 @@ static int nesting=0;
         arglist[argpos]=ARG_DONE; /* flag argument as "present" */
         if (arg[argidx].ident!=0 && arg[argidx].numtags==1)
           lval.cmptag=arg[argidx].tags[0];  /* set the expected tag, if any */
-        lvalue=hier14(&lval);
+        if (literal_arg(&lval)) {
+          ldconst(lval.constval,sPRI);
+          lvalue=FALSE;
+        } else {
+          lvalue=hier14(&lval);
+        }
         /* Mark the symbol as "read" so it won't be omitted from P-code.
          * Native functions are marked as read at the point of their call,
          * so we don't handle them here; see ffcall().
@@ -2256,7 +2268,7 @@ static int nesting=0;
           if (lval.sym!=NULL)
             markusage(lval.sym,uWRITTEN);
           check_tagmismatch_multiple(arg[argidx].tags,arg[argidx].numtags,lval.tag,-1);
-          if (lval.tag!=0)
+          if ((defaults & uTAGOF) && lval.tag!=0)
             append_constval(&taglst,arg[argidx].name,lval.tag,0);
           break;
         case iVARIABLE:
@@ -2269,7 +2281,7 @@ static int nesting=0;
           assert(arg[argidx].numtags>0);
           check_userop(NULL,lval.tag,arg[argidx].tags[0],2,NULL,&lval.tag);
           check_tagmismatch_multiple(arg[argidx].tags,arg[argidx].numtags,lval.tag,-1);
-          if (lval.tag!=0)
+          if ((defaults & uTAGOF) && lval.tag!=0)
             append_constval(&taglst,arg[argidx].name,lval.tag,0);
           argidx++;               /* argument done */
           break;
@@ -2290,7 +2302,7 @@ static int nesting=0;
           } /* if */
           /* otherwise, the address is already in PRI */
           check_tagmismatch_multiple(arg[argidx].tags,arg[argidx].numtags,lval.tag,-1);
-          if (lval.tag!=0)
+          if ((defaults & uTAGOF) && lval.tag!=0)
             append_constval(&taglst,arg[argidx].name,lval.tag,0);
           argidx++;               /* argument done */
           if (lval.sym!=NULL)
@@ -2337,7 +2349,8 @@ static int nesting=0;
               assert(array_sz!=0);/* literal array must have a size */
               if (array_sz<0)
                 array_sz= -array_sz;
-              append_constval(&arrayszlst,arg[argidx].name,array_sz,0);
+              if (defaults & uSIZEOF)
+                append_constval(&arrayszlst,arg[argidx].name,array_sz,0);
             } /* if */
           } else {
             symbol *sym=lval.sym;
@@ -2354,7 +2367,8 @@ static int nesting=0;
                 error(47);        /* array sizes must match */
               else
                 check_index_tagmismatch(sym->name,arg[argidx].idxtag[level],sym->x.tags.index,TRUE,0);
-              append_constval(&arrayszlst,arg[argidx].name,sym->dim.array.length,level);
+              if (defaults & uSIZEOF)
+                append_constval(&arrayszlst,arg[argidx].name,sym->dim.array.length,level);
               sym=finddepend(sym);
               assert(sym!=NULL);
               level++;
@@ -2366,11 +2380,12 @@ static int nesting=0;
               error(47);          /* array sizes must match */
             else
               check_index_tagmismatch(sym->name,arg[argidx].idxtag[level],sym->x.tags.index,TRUE,0);
-            append_constval(&arrayszlst,arg[argidx].name,sym->dim.array.length,level);
+            if (defaults & uSIZEOF)
+              append_constval(&arrayszlst,arg[argidx].name,sym->dim.array.length,level);
           } /* if */
           /* address already in PRI */
           check_tagmismatch_multiple(arg[argidx].tags,arg[argidx].numtags,lval.tag,-1);
-          if (lval.tag!=0)
+          if ((defaults & uTAGOF) && lval.tag!=0)
             append_constval(&taglst,arg[argidx].name,lval.tag,0);
           if (lval.sym!=NULL && (arg[argidx].usage & uCONST)==0)
             markusage(lval.sym,uWRITTEN);
@@ -2424,11 +2439,13 @@ static int nesting=0;
         /* keep the lengths of all dimensions of a multi-dimensional default array */
         assert(arg[argidx].numdim>0);
         if (arg[argidx].numdim==1) {
-          append_constval(&arrayszlst,arg[argidx].name,arg[argidx].defvalue.array.arraysize,0);
+          if (defaults & uSIZEOF)
+            append_constval(&arrayszlst,arg[argidx].name,arg[argidx].defvalue.array.arraysize,0);
         } else {
           for (level=0; level<arg[argidx].numdim; level++) {
             assert(level<sDIMEN_MAX);
-            append_constval(&arrayszlst,arg[argidx].name,arg[argidx].dim[level],level);
+            if (defaults & uSIZEOF)
+              append_constval(&arrayszlst,arg[argidx].name,arg[argidx].dim[level],level);
           } /* for */
         } /* if */
       } else if (arg[argidx].ident==iREFERENCE) {
@@ -2443,7 +2460,7 @@ static int nesting=0;
         check_userop(NULL,arg[argidx].defvalue_tag,arg[argidx].tags[0],2,NULL,&dummytag);
         assert(dummytag==arg[argidx].tags[0]);
       } /* if */
-      if (arg[argidx].defvalue_tag!=0)
+      if ((defaults & uTAGOF) && arg[argidx].defvalue_tag!=0)
         append_constval(&taglst,arg[argidx].name,arg[argidx].defvalue_tag,0);
       pushreg(sPRI);            /* store the function argument on the stack */
       markexpr(sPARM,NULL,0);   /* mark the end of a sub-expression */
@@ -2458,7 +2475,7 @@ static int nesting=0;
   /* now a second loop to catch the arguments with default values that are
    * the "sizeof" or "tagof" of other arguments
    */
-  for (argidx=0; arg[argidx].ident!=0 && arg[argidx].ident!=iVARARGS; argidx++) {
+  for (argidx=0; (defaults & (uSIZEOF | uTAGOF)) && arg[argidx].ident!=0 && arg[argidx].ident!=iVARARGS; argidx++) {
     constvalue *asz;
     cell array_sz;
     if (arglist[argidx]==ARG_DONE)

@@ -1,123 +1,76 @@
-# Advanced Pawn Compiler (APC)
+# Advanced Pawn Compiler 3.11.5o
 
-[Assembler and include performance report](ASSEMBLE.ru.md)
+Компилятор Pawn и дизассемблер AMX для проектов SA-MP. Эта сборка основана на APC 3.11.4. Основные изменения касаются скорости компиляции больших модов. Макросы версии — `__Pawn = 779` и `__PawnBuild = 5`.
 
-**Advanced Pawn Compiler (APC)** is a performance-oriented fork of the Pawn compiler, intended for large Pawn codebases, including SA-MP and open.mp projects.
+[Изменения по версиям](CHANGELOG.md) · [Замеры](benchmarks/README.md) · [Тесты](checks/README.md) · [Лицензия](LICENSE)
 
-> The compatibility update fixes qualified include paths in -Z and incorporates relevant Pawn 3.10.9/3.10.10 changes. See [UPDATE.ru.md](UPDATE.ru.md) for the changes, limitations and benchmarks.
+## Установка в Pawno
 
-## What is included
+1. Закройте Pawno. Сохраните копии старых файлов компилятора.
+2. Скопируйте `pawncc.exe`, `pawnc.dll` и `pawndisasm.exe` из `bin` в папку `pawno` своего проекта. EXE и DLL должны быть из одного выпуска.
+3. Оставьте свои `include` и `pawn.cfg`. Для отладки с CrashDetect используйте `-d2`. Пересоберите мод и проверьте версию в окне компиляции.
 
-- `pawncc` — command-line Pawn compiler.
-- `pawnc` — compiler shared library (`pawnc.dll` on Windows, `libpawnc.so` on Linux).
-- `pawndisasm` — AMX disassembler.
-- `include/`, `examples/`, `doc/` and `xml/` — Pawn includes, examples and documentation.
-- `source/compiler/tests/` — compiler regression fixtures and the PowerShell regression script.
-- `benchmarks/` — large sample source files and a generator for an 80,000-function workload.
-
-## Optimization work
-
-The current source tree contains several performance-oriented changes, including:
-
-- **Peephole optimization:** candidate patterns are indexed to avoid scanning the full pattern list for every instruction sequence.
-- **Stack analysis:** memoization is used for non-recursive call paths, and the traversal is iterative for deep call chains.
-- **Unused-function/reference processing:** `reduce_referrers()` uses a queue-based approach rather than repeatedly rescanning the full set.
-- **Lexer:** token candidates are narrowed using character-based lookup tables, and character classification uses precomputed tables.
-- **Opcode handling:** opcode lookup and reuse avoid repeated string-based searches.
-- **AMX output:** output is buffered, including block writes for repeated cells.
-- **I/O:** larger buffers are used for source and temporary-file operations.
-- **Symbols:** global lookup uses a hash index. New global symbols are linked in constant time and merged in order before list traversal.
-- **Preprocessing:** a hash table indexes macro identifier prefixes independently of their expansion patterns.
-- **Tags:** large tag tables have a name index and cache the highest assigned ID.
-- **References:** insertion tracks the first free slot to avoid rescanning referrer arrays.
-- **Switch tables:** a contiguous buffer stores sorted case values and integer labels, with direct append for increasing values.
-
-These describe implementation changes in the source. Actual speedups depend on the project, compiler flags, platform and filesystem; use the benchmark fixtures to measure your own workloads.
-
-See [`docs/DEVELOPMENT-STATUS.md`](docs/DEVELOPMENT-STATUS.md) for completed checks and work still required before a stable release.
-
-## Compatibility
-
-APC is designed to preserve Pawn source compatibility and the AMX file format while optimizing internal compiler operations. Do not assume byte-for-byte identical output for every source file, flag combination or compiler version. Compare output and, where possible, run generated AMX files in the target AMX environment before deploying.
-
-The codebase is derived from the Pawn compiler and retains upstream notices. APC is an independent fork and is not an official release of SA-MP, open.mp or ITB CompuPhase.
-
-## Build from source
-
-### Linux (CMake + GCC)
-
-Requirements: CMake, a C compiler and a build tool such as Make or Ninja.
-
-```sh
-cmake -S source/compiler -B build/linux \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_TESTING=ON
-cmake --build build/linux --parallel
-ctest --test-dir build/linux --output-on-failure
-```
-
-The compiler executable is produced as `build/linux/pawncc` (the shared library and disassembler are built alongside it).
-
-Example:
-
-```sh
-build/linux/pawncc -iinclude path/to/script.pwn -d2
-```
-
-### Windows (MSVC)
-
-The supplied `build.bat` builds the x86 Windows tools. Install Visual Studio or Build Tools with the **Desktop development with C++** workload and an x86 MSVC toolchain, then run the script from a regular Command Prompt or an x86 Native Tools Command Prompt:
-
-```bat
-build.bat
-```
-
-The resulting files are placed in `bin\\`:
-
-- `pawncc.exe`
-- `pawnc.dll`
-- `pawndisasm.exe`
-
-Keep `pawncc.exe` and `pawnc.dll` together. To use APC with Pawno, copy the compiler files to the compiler directory used by your editor, after backing up the existing files.
-
-## Running regression tests
-
-The CMake test suite can be run with:
-
-```sh
-ctest --test-dir build/linux --output-on-failure
-```
-
-The additional PowerShell regression suite is run separately on Windows:
+Для разовой проверки можно оставить Pawno как есть. Пример для PowerShell из корня APC с выводом в отдельный файл.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File source/compiler/tests/apc-regressions.ps1 `
-  -Compiler .\bin\pawncc.exe `
-  -OutputDirectory .\test-output
+$project = 'D:\server'
+.\bin\pawncc.exe "$project\gamemodes\main.pwn" '-p' "-i$project\gamemodes" "-i$project\pawno\include" '-d2' '-omain-test.amx'
+.\bin\pawndisasm.exe main-test.amx main-test.lst
 ```
 
-The PowerShell suite generates temporary input files and AMX outputs in the selected output directory.
+`-p` отключает автоматическое подключение `default.inc`. При запуске из другой папки укажите также нужные параметры своего `pawn.cfg`. Например, `'-;+'` включает обязательные точки с запятой.
 
-## Benchmarks
+## Отладочная информация
 
-See [`benchmarks/README.md`](benchmarks/README.md). For a fair comparison:
+В заголовке AMX под число записей таблицы строк отведено 16 бит. На большом моде привязок к исходнику может быть больше 65 535. С версии 3.11.4 APC записывает всю таблицу в формате, который понимает CrashDetect 4.21. Для SFS 2.9.6 с `-d2` сохранились все 134 737 записей. Править исходник мода для этого не нужно.
 
-1. Use the same source files, include paths and compiler options.
-2. Use the same machine and power profile.
-3. Separate cold-cache and warm-cache runs.
-4. Perform multiple runs and compare medians.
-5. Confirm that both compilers completed successfully and produced valid output.
+Старые программы, читающие только 16-битный счётчик, могут неверно разобрать длинную таблицу. Для остальных таблиц, включая символы, предел по-прежнему составляет 65 535 записей на таблицу. Если блок невозможно записать целиком, компилятор выдаст warning 240. Номер строки рядом с этим предупреждением указывает, где закончилась компиляция.
 
-The historical screenshot in `benchmarks/historical-benchmark.png` is included as project material; it is not a substitute for a reproducible benchmark report.
+## Сборка под Windows
 
-## Versioning
+Понадобятся Visual Studio или Build Tools, компоненты «Разработка классических приложений на C++», MSVC x86/x64 и Windows SDK. Готовые программы для Pawno собираются под x86.
 
-The project uses `MAJOR.MINOR.PATCH` release labels. The current release is `3.11.4`. The Pawn `__Pawn` numeric version follows the upstream compiler's encoded major/minor convention; it is not the full semantic version string.
+| Команда | Действие |
+| --- | --- |
+| `build.bat` | Собрать релиз в `bin` |
+| `build.bat test` | Перед обновлением `bin` выполнить проверки APC в PowerShell 7 |
+| `build.bat profile` | Собрать версию с замерами времени по этапам компиляции |
+| `build.bat help` | Показать справку |
 
-## License and attribution
+Откройте `cmd` в папке APC и запустите нужную команду. Если автоматический поиск MSVC не сработал, используйте **x86 Native Tools Command Prompt**. При отсутствии `rc.exe` проверьте установку Windows SDK, при отсутствии `pwsh.exe` установите PowerShell 7 для тестов. Если не копируется DLL, закройте Pawno и проверьте права на запись. Подробный журнал лежит в `build\build.log`. После профилирования снова запустите обычную сборку.
 
-The original Pawn license and copyright notices are preserved in [`LICENSE`](LICENSE) and throughout the source files. The project is derived from work by ITB CompuPhase and subsequent Pawn compiler contributors, including the Zeex and pawn-lang projects. Please retain the upstream notices when redistributing modified source versions.
+## Linux и macOS
 
-## Contributing
+В архиве лежат отдельные консольные сборки `pawncc` и `pawndisasm`. Они собраны с помощью Zig 0.14.0 на Windows. Компиляция и линковка прошли для всех трёх платформ. Запуск на Linux и macOS пока не проверен.
 
-Bug reports should include a minimal `.pwn` reproducer, compiler command line, APC build/version, operating system and the observed output. Performance reports should include the exact input, compiler flags and repeated timing results. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+| Система | Каталог |
+| --- | --- |
+| Linux x86-64 с glibc | `bin/x86_64-linux-gnu` |
+| macOS на Apple Silicon | `bin/aarch64-macos` |
+| macOS на Intel | `bin/x86_64-macos` |
+
+Пример для Linux из корня комплекта. На Mac подставьте соответствующий каталог.
+
+```sh
+tools=bin/x86_64-linux-gnu
+chmod +x "$tools/pawncc" "$tools/pawndisasm"
+"$tools/pawncc" checks/loop.pwn -p -d2 -oloop.amx
+"$tools/pawndisasm" loop.amx loop.lst
+```
+
+Для сборки из исходников нужны компилятор C, CMake и система сборки, например Make или Ninja. На macOS подойдут Xcode Command Line Tools и CMake.
+
+```sh
+cmake -S source/compiler -B build/native -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native --parallel
+ctest --test-dir build/native --output-on-failure
+cmake --install build/native --prefix "$PWD/build/install"
+```
+
+CMake устанавливает программы в `bin`, библиотеку в `lib`, заголовки Pawn в `include` внутри выбранного каталога. При переносе такой сборки сохраняйте их расположение. Для SA-MP укажите `-i/path/to/pawno/include` и проверьте регистр имён файлов.
+
+## Исходники
+
+APC — модифицированная версия компилятора Pawn от ITB CompuPhase. В основе этой ветки — работы [Zeex](https://github.com/Zeex/pawn) и [pawn-lang](https://github.com/pawn-lang/compiler).
+
+`source/compiler` содержит компилятор, `source/amx` — виртуальную машину и код чтения отладочных таблиц. В `doc` лежат руководства Pawn. В `doc/history` сохранены материалы прежних выпусков и авторов. Примеры языка находятся в `examples`.

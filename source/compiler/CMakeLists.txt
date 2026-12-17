@@ -1,12 +1,13 @@
 cmake_minimum_required(VERSION 3.10)
 project(pawnc C)
 
-set(VERSION_MAJOR 3)
-set(VERSION_MINOR 11)
-set(VERSION_BUILD 4)
-set(VERSION ${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_BUILD})
-set(VERSION_STR ${VERSION})
-math(EXPR VERSION_INT "${VERSION_MAJOR} << 8 | ${VERSION_MINOR}")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version.h" version_defs REGEX "^#define VERSION_")
+foreach(def IN LISTS version_defs)
+  if(def MATCHES "^#define VERSION_([A-Z]+) +(.+)$")
+    string(REPLACE "\"" "" VERSION_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+  endif()
+endforeach()
+message(STATUS "Advanced Pawn Compiler ${VERSION_STR}")
 
 # check for optional include files
 include(CheckIncludeFile)
@@ -51,7 +52,10 @@ if(MSVC)
 endif()
 
 if(UNIX)
-  add_definitions(-DLINUX -DENABLE_BINRELOC -g)
+  add_definitions(-DLINUX)
+  if(NOT APPLE)
+    add_definitions(-DENABLE_BINRELOC)
+  endif()
   include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../linux)
   link_libraries(pthread)
 endif()
@@ -59,10 +63,6 @@ endif()
 if(APPLE)
   set(CMAKE_MACOSX_RPATH ON)
 endif()
-
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/version.h.in
-               ${CMAKE_CURRENT_BINARY_DIR}/version.h)
-include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 # The Pawn compiler shared library
 set(PAWNC_SRCS
@@ -102,13 +102,17 @@ if(WIN32)
     set(PAWNC_SRCS ${PAWNC_SRCS} libpawnc.def)
   endif()
 endif()
-if(UNIX)
+if(UNIX AND NOT APPLE)
   set(PAWNC_SRCS
     ${PAWNC_SRCS}
     ${CMAKE_CURRENT_SOURCE_DIR}/../linux/binreloc.c
   )
 endif()
 add_library(pawnc SHARED ${PAWNC_SRCS})
+if(UNIX)
+  target_link_libraries(pawnc m)
+  target_compile_options(pawnc PRIVATE -fno-strict-aliasing)
+endif()
 if(WATCOM)  #Watcom C/C++ does not support a .DEF file for the exports
   set_target_properties(pawnc PROPERTIES LINK_FLAGS "/exp=libpawnc")
 elseif(MINGW)
@@ -132,6 +136,13 @@ if(WIN32)
   endif()
 endif()
 add_executable(pawncc ${PAWNCC_SRCS})
+if(WIN32)
+  target_compile_definitions(pawncc PRIVATE STAND_ALONE)
+elseif(APPLE)
+  set_target_properties(pawncc PROPERTIES INSTALL_RPATH "@loader_path/../lib")
+else()
+  set_target_properties(pawncc PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
+endif()
 target_link_libraries(pawncc pawnc)
 
 # The Pawn disassembler
@@ -140,14 +151,15 @@ set(PAWNDISASM_SRCS
   ../amx/amxdbg.c
 )
 add_executable(pawndisasm ${PAWNDISASM_SRCS})
-if(UNIX)
-  target_link_libraries(pawndisasm dl)
+if(CMAKE_DL_LIBS)
+  target_link_libraries(pawndisasm ${CMAKE_DL_LIBS})
 endif()
 
 # Install compiler and disassembler binaries
 install(TARGETS pawnc pawncc pawndisasm
         RUNTIME DESTINATION bin
         LIBRARY DESTINATION lib)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../include/" DESTINATION include)
 if(MSVC)
   # If building with Microsoft Visual C++ also install corresponding
   # Program Database files (for debugging)
@@ -155,7 +167,7 @@ if(MSVC)
     FILES ${PROJECT_BINARY_DIR}/\${CMAKE_INSTALL_CONFIG_NAME}/pawnc.pdb
           ${PROJECT_BINARY_DIR}/\${CMAKE_INSTALL_CONFIG_NAME}/pawncc.pdb
           ${PROJECT_BINARY_DIR}/\${CMAKE_INSTALL_CONFIG_NAME}/pawndisasm.pdb
-    DESTINATION bin)
+    DESTINATION bin OPTIONAL)
 endif()
 
 # Generate tests (only if enabled, i.e. BUILD_TESTING=ON)

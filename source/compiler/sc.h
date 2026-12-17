@@ -72,7 +72,7 @@ void pc_profile_record(enum pc_profile_stage stage,double start,uint64_t items);
 
 #if defined _MSC_VER
   #define SC_FASTCALL __fastcall
-#elif defined __GNUC__ && (defined __i386__ || defined __x86_64__ || defined __amd64__)
+#elif defined __GNUC__ && defined __i386__
   #if !defined __x86_64__ && !defined __amd64__ && (__GNUC__>=4 || __GNUC__==3 && __GNUC_MINOR__>=4)
     #define SC_FASTCALL __attribute__((fastcall))
   #else
@@ -575,7 +575,7 @@ char *pc_readasm(void *handle,char *target,int maxchars);
 void *pc_openbin(char *filename);
 void pc_closebin(void *handle,int deletefile);
 void pc_resetbin(void *handle,long offset);
-int  pc_writebin(void *handle,void *buffer,int size);
+int  pc_writebin(void *handle,const void *buffer,int size);
 long pc_lengthbin(void *handle); /* return the length of the file */
 
 #if defined __cplusplus
@@ -627,6 +627,8 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym);
 SC_FUNC void lexpush(void);
 SC_FUNC void lexclr(int clreol);
 SC_FUNC int matchtoken(int token);
+SC_FUNC int matchop(const int *ops);
+SC_FUNC int literal_arg(value *arg);
 SC_FUNC int tokeninfo(cell *val,char **str);
 SC_FUNC int needtoken(int token);
 SC_FUNC void litadd(cell value);
@@ -834,7 +836,8 @@ SC_FUNC valuepair *push_heaplist(long first, long second);
 SC_FUNC int popfront_heaplist(long *first, long *second);
 SC_FUNC void delete_heaplisttable(void);
 SC_FUNC stringlist *insert_dbgfile(const char *filename);
-SC_FUNC stringlist *insert_dbgline(int linenr);
+SC_FUNC void insert_dbgline(int linenr);
+SC_FUNC const void *get_dbglines(size_t *count);
 SC_FUNC stringlist *insert_dbgsymbol(symbol *sym);
 SC_FUNC char *get_dbgstring(int index);
 SC_FUNC void delete_dbgstringtable(void);

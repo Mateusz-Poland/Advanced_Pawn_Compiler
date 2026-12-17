@@ -39,7 +39,11 @@
 
 #if defined LINUX || defined __FreeBSD__ || defined __OpenBSD__
   #include <sclinux.h>
-  #include <binreloc.h> /* from BinReloc, see www.autopackage.org */
+  #if defined __APPLE__
+    #include <mach-o/dyld.h>
+  #else
+    #include <binreloc.h>
+  #endif
 #endif
 
 #if defined LINUX || defined __APPLE__
@@ -456,7 +460,7 @@ void pc_resetbin(void *handle,long offset)
   PC_PROFILE_END(write,0);
 }
 
-int pc_writebin(void *handle,void *buffer,int size)
+int pc_writebin(void *handle,const void *buffer,int size)
 {
   size_t written;
   PC_PROFILE_BEGIN(write);
@@ -1527,13 +1531,18 @@ static void setconfig(char *root)
   #if defined macintosh
     insert_path(":include:");
   #else
-    char path[_MAX_PATH];
+    char path[_MAX_PATH+16]={0};
     char *ptr,*base;
     int len;
 
     /* add the default "include" directory */
     #if defined __WIN32__ || defined _WIN32
-      GetModuleFileName(NULL,path,_MAX_PATH);
+      if (GetModuleFileName(NULL,path,sizeof path)>=sizeof path)
+        path[0]='\0';
+    #elif defined __APPLE__
+      uint32_t capacity=sizeof path;
+      if (_NSGetExecutablePath(path,&capacity)!=0)
+        strlcpy(path,root!=NULL ? root : "",sizeof path);
     #elif defined LINUX || defined __FreeBSD__ || defined __OpenBSD__
       /* see www.autopackage.org for the BinReloc module */
       br_init_lib(NULL);
@@ -1549,6 +1558,8 @@ static void setconfig(char *root)
       if ((ptr=strpbrk(path," \t/"))!=NULL)
         *ptr='\0';
     #endif
+    if (strlen(path)>=_MAX_PATH)
+      path[0]='\0';
     /* terminate just behind last \ or : */
     if ((ptr=strrchr(path,DIRSEP_CHAR))!=NULL || (ptr=strchr(path,':'))!=NULL) {
       /* If there is no "\" or ":", the string probably does not contain the
@@ -3509,8 +3520,18 @@ static char *tag2str(char *dest,int tag)
 {
   tag &= TAGMASK;
   assert(tag>=0);
-  sprintf(dest,"0%x",tag);
-  return isdigit(dest[1]) ? &dest[1] : dest;
+  {
+    static const char digits[]="0123456789abcdef";
+    char *p=dest+9;
+    *p='\0';
+    do {
+      *--p=digits[tag & 15];
+      tag>>=4;
+    } while (tag);
+    if (*p>'9')
+      *--p='0';
+    return p;
+  }
 }
 
 SC_FUNC char *operator_symname(char *symname,char *opername,int tag1,int tag2,int numtags,int resulttag)
@@ -3520,12 +3541,14 @@ SC_FUNC char *operator_symname(char *symname,char *opername,int tag1,int tag2,in
 
   assert(numtags>=1 && numtags<=2);
   opertok= (opername[1]=='\0') ? opername[0] : 0;
-  if (opertok=='=')
-    sprintf(symname,"%s%s%s",tag2str(tagstr1,resulttag),opername,tag2str(tagstr2,tag1));
-  else if (numtags==1 || opertok=='~')
-    sprintf(symname,"%s%s",opername,tag2str(tagstr1,tag1));
-  else
-    sprintf(symname,"%s%s%s",tag2str(tagstr1,tag1),opername,tag2str(tagstr2,tag2));
+  if (opertok!='=' && (numtags==1 || opertok=='~')) {
+    strcpy(symname,opername);
+    strcat(symname,tag2str(tagstr1,tag1));
+  } else {
+    strcpy(symname,tag2str(tagstr1,opertok=='=' ? resulttag : tag1));
+    strcat(symname,opername);
+    strcat(symname,tag2str(tagstr2,opertok=='=' ? tag1 : tag2));
+  }
   return symname;
 }
 
@@ -4846,11 +4869,8 @@ typedef struct {
 
 static void reduce_referrers(symbol *root)
 {
-  /* Worklist version. The original rescanned the whole symbol table for every
-   * unreferenced function and restarted until nothing changed (quadratic).
-   * Here: build the reverse "refers to" lists once, then remove unreferenced
-   * functions one at a time, queueing symbols whose last referrer vanished.
-   * The fixed point is the same. */
+  /* Mark reachable symbols from entry points before removing edges.
+   * A cycle with no incoming live edge is not a root. */
   int i,n,head,tail,*queue,*outstart,*fill;
   referrer_edge *outlist;
   symbol *sym,**tab;
@@ -4914,31 +4934,39 @@ static void reduce_referrers(symbol *root)
   } /* for */
 
   head=tail=0;
+  memset(fill,0,n*sizeof(*fill));
   for (i=0; i<n; i++) {
     sym=tab[i];
-    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0
-        && (sym->usage & uPUBLIC)==0 && strcmp(sym->name,uMAINFUNC)!=0 && strcmp(sym->name,uENTRYFUNC)!=0
-        && sym->rr_cnt==0)
+    if (sym->ident!=iFUNCTN || (sym->usage & (uPUBLIC | uNATIVE))!=0
+        || strcmp(sym->name,uMAINFUNC)==0 || strcmp(sym->name,uENTRYFUNC)==0) {
+      fill[i]=1;
       queue[tail++]=i;
-  } /* for */
+    }
+  }
   while (head<tail) {
+    int from=queue[head++],k;
+    for (k=outstart[from]; k<outstart[from+1]; k++) {
+      int to=outlist[k].symbol_index;
+      if (!fill[to]) {
+        fill[to]=1;
+        queue[tail++]=to;
+      }
+    }
+  }
+  for (i=0; i<n; i++) {
     int k;
-    sym=tab[queue[head++]];
-    sym->usage&=~(uREAD | uWRITTEN);
-    for (k=outstart[sym->rr_idx]; k<outstart[sym->rr_idx+1]; k++) {
+    if (fill[i])
+      continue;
+    tab[i]->usage&=~(uREAD | uWRITTEN);
+    for (k=outstart[i]; k<outstart[i+1]; k++) {
       referrer_edge *edge=&outlist[k];
       symbol *ref=tab[edge->symbol_index];
-      if (ref->refer[edge->refer_index]==sym) {
-        ref->refer[edge->refer_index]=NULL;
-        if (edge->refer_index<ref->first_free_referrer)
-          ref->first_free_referrer=edge->refer_index;
-        ref->rr_cnt--;
-        if (ref->rr_cnt==0 && ref->ident==iFUNCTN && (ref->usage & uNATIVE)==0
-            && (ref->usage & uPUBLIC)==0 && strcmp(ref->name,uMAINFUNC)!=0 && strcmp(ref->name,uENTRYFUNC)!=0)
-          queue[tail++]=ref->rr_idx;
-      } /* if */
-    } /* for */
-  } /* while */
+      ref->refer[edge->refer_index]=NULL;
+      if (edge->refer_index<ref->first_free_referrer)
+        ref->first_free_referrer=edge->refer_index;
+      ref->rr_cnt--;
+    }
+  }
   /* variables without referrers */
   for (i=0; i<n; i++) {
     sym=tab[i];
@@ -4997,7 +5025,8 @@ static long max_stacksize(symbol *root,int *recursion)
    * results. The heap-backed frames also support very deep call chains. */
   for (sym=root->next; sym!=NULL; sym=sym->next) {
     symbol *next;
-    if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0 || sym->ms_state!=0)
+    if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0 || sym->ms_state!=0
+        || ((sym->usage & (uPUBLIC | uREAD))==0 && strcmp(sym->name,uENTRYFUNC)!=0))
       continue;
     depth=0;
     next=sym;
@@ -6071,30 +6100,23 @@ static int dofor(void)
 typedef struct {
   cell value;
   int label;
+  int line;
 } switch_case;
 
-static void add_switch_case(switch_case **cases,switch_case *local_cases,
-                            size_t *capacity,int count,cell value,int label)
+static int compare_cases(const void *a,const void *b)
 {
-  size_t pos=count;
+  const switch_case *x=(const switch_case *)a,*y=(const switch_case *)b;
+  if (x->value!=y->value)
+    return x->value<y->value ? -1 : 1;
+  return (x->line>y->line)-(x->line<y->line);
+}
+
+static void add_switch_case(switch_case **cases,switch_case *local_cases,
+                            size_t *capacity,int count,cell value,int label,int *ordered)
+{
   switch_case *items=*cases;
-
-  /* Increasing labels append directly. For out-of-order values, find the
-   * insertion point and detect duplicates while still at the source label. */
-  if (pos>0 && items[pos-1].value>=value) {
-    size_t first=0,last=pos;
-    while (first<last) {
-      size_t middle=first+(last-first)/2;
-      if (items[middle].value<value)
-        first=middle+1;
-      else
-        last=middle;
-    }
-    pos=first;
-    if (items[pos].value==value)
-      error(40,value);
-  }
-
+  if (count>0 && items[count-1].value>=value)
+    *ordered=FALSE;
   if ((size_t)count==*capacity) {
     if (*capacity>(size_t)-1/2/sizeof(*items))
       error(103);
@@ -6110,14 +6132,14 @@ static void add_switch_case(switch_case **cases,switch_case *local_cases,
       error(103);
     *cases=items;
   }
-  if (pos<(size_t)count)
-    memmove(items+pos+1,items+pos,(count-pos)*sizeof(*items));
-  items[pos].value=value;
-  items[pos].label=label;
+  items[count].value=value;
+  items[count].label=label;
+  items[count].line=fline;
 }
 
 static void doswitch(void)
 {
+  int ordered=TRUE;
   int lbl_table,lbl_exit,lbl_case;
   int swdefault,casecount,i;
   short saved_allowtags;
@@ -6167,7 +6189,7 @@ static void doswitch(void)
          */
 
         constexpr(&val,NULL,NULL);
-        add_switch_case(&cases,local_cases,&case_capacity,casecount++,val,lbl_case);
+        add_switch_case(&cases,local_cases,&case_capacity,casecount++,val,lbl_case,&ordered);
         if (matchtoken(tDBLDOT)) {
           cell end;
           constexpr(&end,NULL,NULL);
@@ -6175,7 +6197,7 @@ static void doswitch(void)
             error(50);                  /* invalid range */
           while (val<end) {
             val++;
-            add_switch_case(&cases,local_cases,&case_capacity,casecount++,val,lbl_case);
+            add_switch_case(&cases,local_cases,&case_capacity,casecount++,val,lbl_case,&ordered);
           }
         }
       } while (matchtoken(','));
@@ -6208,6 +6230,17 @@ static void doswitch(void)
     } /* switch */
   } while (tok!=endtok);
 
+  if (!ordered) {
+    qsort(cases,casecount,sizeof(*cases),compare_cases);
+    for (i=1; i<casecount; i++) {
+      if (cases[i-1].value==cases[i].value) {
+        errorset(sSETPOS,cases[i].line);
+        error(40,cases[i].value);
+        errorset(sSETPOS,-1);
+        break;
+      }
+    }
+  }
   /* Generate the sorted table before the general exit label. */
   setlabel(lbl_table);
   strcpy(labelname,itoh(swdefault ? lbl_case : lbl_exit));

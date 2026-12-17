@@ -134,7 +134,9 @@ static char *errmsg[] = {
 /*093*/  "pragma argument exceeds %d characters\n",
 /*094*/  "\"__addressof\" operator is invalid in preprocessor expressions\n",
 /*095*/  "cannot read the value of \"%s\" in its own initializer\n",
-/*096*/  "cannot assign to \"%s\" in its own initializer\n"
+/*096*/  "cannot assign to \"%s\" in its own initializer\n",
+/*097*/  "division or remainder by constant zero\n",
+/*098*/  "constant quotient exceeds the signed cell range\n"
 };
 
 static char *fatalmsg[] = {

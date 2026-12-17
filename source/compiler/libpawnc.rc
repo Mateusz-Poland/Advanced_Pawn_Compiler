@@ -15,14 +15,14 @@ AppIcon ICON "../bin/pawn.ico"
  */
 #define VERSION              VERSION_MAJOR
 #define REVISION             VERSION_MINOR
-#define BUILD                0
+#define BUILD                VERSION_BUILD
 #define VERSIONSTR           VERSION_STR "\0"
 #if defined STAND_ALONE
 #define VERSIONNAME          "pawncc.exe\0"
 #define VERSIONDESCRIPTION   "Advanced Pawn Compiler\0"
 #define VERSIONPRODUCTNAME   "APC\0"
 #else
-#define VERSIONNAME          "libpawnc.dll\0"
+#define VERSIONNAME          "pawnc.dll\0"
 #define VERSIONDESCRIPTION   "APC compiler library\0"
 #define VERSIONPRODUCTNAME   "APC\0"
 #endif
@@ -39,7 +39,11 @@ FILEFLAGS      0
 #else
   FILEOS       VOS__WINDOWS16
 #endif
+#ifdef STAND_ALONE
+FILETYPE       VFT_APP
+#else
 FILETYPE       VFT_DLL
+#endif
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN

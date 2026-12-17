@@ -1323,6 +1323,10 @@ SC_FUNC void stgbuffer_cleanup(void)
 SC_FUNC void stgmark(char mark)
 {
   if (staging) {
+    if (sc_status==statFIRST) {
+      stgidx++;
+      return;
+    }
     CHECK_STGBUFFER(stgidx);
     stgbuf[stgidx++]=mark;
     stglen++;
@@ -1369,9 +1373,15 @@ static int filewrite(char *str)
  */
 SC_FUNC void stgwrite(const char *st)
 {
-  int len;
+  int len,st_len;
   PC_PROFILE_BEGIN(generate);
-  int st_len=strlen(st);
+  /* The discovery passes only compare and restore staging positions. */
+  if (sc_status==statFIRST) {
+    if (staging)
+      stgidx++;
+    return;
+  }
+  st_len=strlen(st);
 
   if (staging) {
     assert(stgidx==0 || stgbuf!=NULL);  /* staging buffer must be valid if there is (apparently) something in it */
@@ -1399,7 +1409,12 @@ SC_FUNC void stgwrite(const char *st)
 /* Insert a complete instruction before staged code that depends on it. */
 SC_FUNC void stginsert(int index,const char *line)
 {
-  int length=(int)strlen(line)+1;
+  int length;
+  if (sc_status==statFIRST) {
+    stgidx++;
+    return;
+  }
+  length=(int)strlen(line)+1;
   assert(staging && index>=0 && index<=stgidx);
   assert(length>1 && line[length-2]=='\n');
   CHECK_STGBUFFER(stgidx+length);
@@ -1433,12 +1448,12 @@ SC_FUNC void stgout(int index)
   /* first pass: sub-expressions */
   if (sc_status==statWRITE)
     reordered=stgstring(&stgbuf[index],&stgbuf[stgidx]);
-  stglen=stgidx-index;
+  stglen=sc_status==statFIRST ? 0 : stgidx-index;
   stgidx=index;
 
   /* second pass: optimize the buffer created in the first pass */
   if (sc_status==statWRITE) {
-    if (reordered) {
+    if (reordered && pc_optimize!=sOPTIMIZE_NONE) {
       stgopt(stgpipe,stgpipe+pipeidx,filewrite);
     } else {
       /* there is no sense in re-optimizing if the order of the sub-expressions
@@ -1483,16 +1498,13 @@ static int stgstring(char *start,char *end)
 {
   char *ptr;
   int nest,argc,arg;
-  argstack *stack;
+  argstack small[16],*stack;
   int reordered=0;
 
   while (start<end) {
     if (*start==sSTARTREORDER) {
       start+=1;         /* skip token */
-      /* allocate a argstack with sMAXARGS items */
-      stack=(argstack *)malloc(sMAXARGS*sizeof(argstack));
-      if (stack==NULL)
-        error(103);     /* insufficient memory */
+      stack=small;
       reordered=1;      /* mark that the expression is reordered */
       nest=1;           /* nesting counter */
       argc=0;           /* argument counter */
@@ -1513,6 +1525,12 @@ static int stgstring(char *start,char *end)
               if (arg>=0)
                 stack[arg].end=start-1; /* finish previous argument */
               arg=(unsigned char)*start - sEXPRSTART;
+              if (arg>=16 && stack==small) {
+                stack=(argstack *)malloc(sMAXARGS*sizeof(*stack));
+                if (!stack)
+                  error(103);
+                memcpy(stack,small,sizeof small);
+              }
               stack[arg].start=start+1;
               if (arg>=argc)
                 argc=arg+1;
@@ -1529,12 +1547,20 @@ static int stgstring(char *start,char *end)
         argc--;
         stgstring(stack[argc].start,stack[argc].end);
       } /* while */
-      free(stack);
+      if (stack!=small)
+        free(stack);
     } else {
       ptr=start;
       while (ptr<end && *ptr!=sSTARTREORDER)
         ptr+=strlen(ptr)+1;
-      stgopt(start,ptr,rebuffer);
+      if (pc_optimize==sOPTIMIZE_NONE) {
+        int bytes=(int)(ptr-start);
+        CHECK_STGPIPE(pipeidx+bytes);
+        memcpy(stgpipe+pipeidx,start,bytes);
+        pipeidx+=bytes;
+      } else {
+        stgopt(start,ptr,rebuffer);
+      }
       start=ptr;
     } /* if */
   } /* while */
@@ -1666,7 +1692,7 @@ static int matchsequence(char *start,char *end,char *pattern,
       assert(*(start+1)=='\0');
       start+=2;                 /* skip '\n' and '\0' */
       if (*(pattern+1)!='\0')
-        while ((start<end && *start=='\t') || *start==' ')
+        while (start<end && (*start=='\t' || *start==' '))
           start++;              /* skip leading white space of next instruction */
       break;
     default:
@@ -1791,6 +1817,16 @@ static void strreplace(char *dest,char *replace,int sub_length,int repl_length,i
 static short *optidx[OPTIDX_BUCKETS];
 static int optidx_sep=0;        /* index of the first empty separator entry */
 static int optidx_ready=0;
+static unsigned char second_op[512];
+
+static unsigned char op_initial(const char *p)
+{
+  unsigned char ch;
+  while (*p==' ' || *p=='\t')
+    p++;
+  ch=(unsigned char)*p;
+  return (ch>='A' && ch<='Z') ? ch+('a'-'A') : ch;
+}
 
 static unsigned optidx_hash(const char *tok,int len)
 {
@@ -1833,6 +1869,11 @@ static void optidx_build(void)
       keylen[seq]=-2;           /* separator: never a candidate */
       continue;
     } /* if */
+    {
+      const char *next=strchr(sequences[seq].find,'!');
+      if (next && next[1]>='a' && next[1]<='z')
+        second_op[seq]=(unsigned char)next[1];
+    }
     keylen[seq]=optidx_patkey(sequences[seq].find);
     if (keylen[seq]<0) {
       for (b=0; b<OPTIDX_BUCKETS; b++)
@@ -1907,11 +1948,22 @@ static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
       matches=0;
       start=debut;
       while (start<end) {
+        int second=-1;
         cand=optidx_candidates(start,end);
         ci=0;
         while (cand[ci]>=0 && cand[ci]<limit) {
           PC_PROFILE_INCREMENT(checks);
           seq=cand[ci];
+          if (second_op[seq]) {
+            if (second<0) {
+              char *next=start+strlen(start)+1;
+              second=next<end ? op_initial(next) : 0;
+            }
+            if (second_op[seq]!=second) {
+              ci++;
+              continue;
+            }
+          }
           if (matchsequence(start,end,sequences[seq].find,symbols,&match_length)) {
             char *replace=replacesequence(sequences[seq].replace,symbols,
                                           replacement,sizeof replacement,&repl_length);
@@ -1930,6 +1982,7 @@ static void stgopt(char *start,char *end,int (*outputfunc)(char *str))
 
               code_idx-=sequences[seq].savesize;
               matches++;
+              second=-1;
               cand=optidx_candidates(start,end);  /* restart search for matches */
               ci=0;
             } else {

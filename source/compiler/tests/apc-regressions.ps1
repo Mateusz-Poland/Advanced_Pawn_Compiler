@@ -453,7 +453,9 @@ $nameTable = [BitConverter]::ToInt32($bytes, 52)
 if ($stride -ne 8 -or $nativeOffset - $publicOffset -ne $stride * $count) {
     throw 'Wrong AMX public table size.'
 }
-if (($flags -band 2) -ne 0 -or $size -ne $bytes.Length -or $exported.Messages -notmatch 'warning 240') {
+if (($flags -band 2) -eq 0 -or $size -ge $bytes.Length -or $exported.Messages -match 'warning 240' -or
+    [BitConverter]::ToUInt16($bytes,$size+14) -lt $count -or
+    [BitConverter]::ToInt32($bytes,$size) -ne ($bytes.Length-$size)) {
     throw 'The oversized debug section was not handled correctly.'
 }
 for ($i = 0; $i -lt $count; $i++) {
@@ -529,5 +531,53 @@ main() {
 '@)
 if ([IO.File]::ReadAllText($variadicAssembly) -notmatch '(?m)inc\.i[^\r\n]*\r?\n\s*load\.i[^\r\n]*\r?\n\s*heap 4') {
     throw 'A computed variadic array cell must be copied to the heap.'
+}
+$dead = Invoke-PawnCase -Name 'dead-cycle' -Source 'stock a(n){return n?b(n-1):0;} stock b(n){return a(n);} main(){return 42;}' -Flags @('-p','-v2','-d1')
+$control = Invoke-PawnCase -Name 'no-cycle' -Source 'main(){return 42;}' -Flags @('-p','-v2','-d1')
+if ($dead.Messages -match 'due to recursion' -or (Get-FileHash $dead.Amx).Hash -ne (Get-FileHash $control.Amx).Hash) {throw 'Dead cycle retained'}
+[void](Invoke-PawnCase -Name 'zero-div' -Source 'main(){new x=7;return x / (2-2);}' -ExpectedError 'error 097')
+[void](Invoke-PawnCase -Name 'zero-rem' -Source 'main(){new x=7;return x % 0;}' -ExpectedError 'error 097')
+[void](Invoke-PawnCase -Name 'min-overflow' -Source 'main(){return cellmin / -1;}' -ExpectedError 'error 098')
+[void](Invoke-PawnCase -Name 'min-arithmetic' -Source @'
+#if cellmin / 2 != -1073741824 || cellmin % 3 != 1 || cellmin / -3 != 715827882
+#error Bad folded cellmin
+#endif
+main(){return 42;}
+'@)
+foreach ($n in 32767,32768,65535,65536,65537,131072,134737) {
+    $source="new n;`nmain(){`n"+("n++;`n"*($n-2))+"return n;`n}`n"
+    $img=Invoke-PawnCase -Name "debug-$n" -Flags @('-p','-d2') -Source $source
+    $b=[IO.File]::ReadAllBytes($img.Amx)
+    $off=[BitConverter]::ToInt32($b,0)
+    if (($b[8] -band 2) -eq 0 -or $img.Messages -match 'warning 240' -or $off+[BitConverter]::ToInt32($b,$off) -ne $b.Length) {throw "Debug block missing for $n"}
+    $pos=$off+22+4
+    while($b[$pos] -ne 0){$pos++}
+    $pos++
+    $num=[int][BitConverter]::ToUInt16($b,$off+12)
+    while($num -and [BitConverter]::ToInt32($b,$pos+8*$num) -gt [BitConverter]::ToInt32($b,$pos+8*$num-8)){$num+=65536}
+    if($num -lt $n -or $num -gt ($n+1) -or [BitConverter]::ToInt32($b,$pos+8*($n-1)+4) -ne $n){throw "Wrong line map for $n ($num)"}
+}
+# Check both process status and the complete ordered list of diagnostics.
+$legacy = @{
+    gh_217 = '0:237,237,237,237,234,234'
+    gh_283 = '0:234'
+    md_array_crash_gh_220 = '0:'
+    meaningless_class_specifiers_gh_172 = '0:238,238'
+    reset_errline_gh_230 = '1:017,215,204,204'
+    too_many_args_crash_gh_298 = '1:045,215,001,029,107'
+    unused_symbol_line_gh_252 = '0:203,203,203'
+}
+foreach ($key in $legacy.Keys) {
+    $fixture = Join-Path $PSScriptRoot "$key.pwn"
+    $target = Join-Path $scratch.FullName "$key.amx"
+    $extra = if ($key -eq 'meaningless_class_specifiers_gh_172') { '-w203-' } else { '-v1' }
+    $msg = (& $Compiler $fixture '-p' "-i$PSScriptRoot/../../../include" '-;+' '-(+' $extra "-o$target" 2>&1 | Out-String)
+    $code = $LASTEXITCODE
+    $ids = [regex]::Matches($msg, '(?:warning|error) (\d{3}):') | ForEach-Object { $_.Groups[1].Value }
+    if (("$code" + ':' + ($ids -join ',')) -ne $legacy[$key] -or (Test-Path $target) -ne ($code -eq 0)) {throw "$key failed ($code). $msg"}
+}
+foreach ($name in 'arguments','many-args') {
+    $source = Get-Content -Raw (Join-Path $PSScriptRoot "../../../checks/$name.pwn")
+    [void](Invoke-PawnCase -Name $name -Source $source -Flags @('-p'))
 }
 Write-Output "APC regressions passed. Fixtures and AMX files are in $($scratch.FullName)"

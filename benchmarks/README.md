@@ -1,45 +1,43 @@
-# Benchmark fixtures
+# Замеры 3.11.4 и 3.11.5o
 
-This directory contains optional, large Pawn input files used for local performance and regression checks.
+Windows, релизные сборки MSVC x86 без профилирования. Для каждой версии и каждого проекта выполнены один прогрев и три замера с чередованием порядка запуска. Время измерялось от запуска `pawncc` до его завершения с перенаправлением сообщений в файл. Подсчёт SHA-256 в замер не входит.
 
-## SA-MP-style large source
+| Проект | 3.11.4, мс | 3.11.5o, мс | Сокращение времени | Записей строк в AMX |
+| --- | ---: | ---: | ---: | ---: |
+| Arizona | 2 352 | 1 644 | 30,1% | 104 299 |
+| Flin RP v2 | 7 649 | 5 938 | 22,4% | 169 743 |
+| SFS 2.9.6 | 4 669 | 3 152 | 32,5% | 134 737 |
+| derev | 3 322 | 1 745 | 47,5% | 127 860 |
 
-- `samp-large-project/gamemodes/big_test.pwn` is the large sample source from the supplied package.
-- `samp-large-project/include/` contains the accompanying include set.
+В таблице приведены медианы без прогрева. Сумма медиан уменьшилась с 17,992 до 12,479 с (30,6%). В [results.csv](results.csv) сохранены все 32 запуска. Нулевой запуск — прогрев. Для каждого проекта совпали SHA-256 полных AMX, включая блок отладки. Количество записей проверено считывателем CrashDetect 4.21.
 
-Use the empty prefix option `-p` when compiling these SA-MP fixtures from the release directory. This lets the fixture provide the native declarations through a_samp.
+## Условия
 
-Example (Windows):
+У обеих версий совпадали пути к исходнику, порядок поиска заголовков и параметры. Использовались `-p`, затем `-i` для каталогов `gamemodes`, `pawno/include` и `include` проекта. Параметры из `pawn.cfg` передавались явно.
 
-```bat
-bin\pawncc.exe -p -i"benchmarks\samp-large-project\include" "benchmarks\samp-large-project\gamemodes\big_test.pwn" -d2 -obig_test.amx
-```
+| Проект | Параметры |
+| --- | --- |
+| Arizona | `-v2 -d3 -;+` |
+| Flin RP v2 | `-Z -O2 -d0`, затем настройки редактора `-;+ -(+ -d3` |
+| SFS 2.9.6 | `-Z -d2` и настройки предупреждений проекта |
+| derev | `-v2 -Z -O2 -d3 -t4`, настройки предупреждений проекта и `-;+` |
 
-Example (Linux):
+В SFS и derev использованы `-w239- -w214- -w208- -w218- -w219- -w203- -w204-`. В Arizona и derev обязательные точки с запятой нужны для многострочных выражений `return`. Игровые исходники в комплект не входят.
 
-```sh
-build/linux/pawncc -p -ibenchmarks/samp-large-project/include \
-  benchmarks/samp-large-project/gamemodes/big_test.pwn -d2 -obuild/big_test.amx
-```
+Обе версии выдали 11 925 предупреждений на Arizona. Для derev обе оценили расход стека в 52 556 байт при выделенных 16 384 байтах общей памяти стека и кучи. Это статическая оценка. Игровые сценарии под нагрузкой здесь не проверялись.
 
-## Generated 80,000-function workload
+## Где тратилось время
 
-Run `generators/generate-realistic-gm.bat` from a writable working directory on Windows. It creates `realistic_gm.pwn` with 80,000 function definitions and 80,000 calls. Compile it with the include directory above:
+В профиле 3.11.4 на SFS было три прохода, 22,3 млн обращений к лексеру, 43,8 млн вызовов генератора промежуточного кода и 18,6 млн проверок шаблонов оптимизации. На Flin с `-d3` за два прохода лексер вызывался 30,6 млн раз. Проверок шаблонов не было, но оставались затраты на разбор аргументов и промежуточные буферы. Поэтому часть ускорений действует и при отключённой оптимизации.
 
-```bat
-bin\pawncc.exe -p -i"benchmarks\samp-large-project\include" realistic_gm.pwn -d2
-```
+Для своего проекта соберите `build.bat profile` и запустите обычную команду компиляции. Время родительского этапа включает вложенные вызовы. Для сравнения версий по общему времени используйте обычные релизные сборки.
 
-The generated workload is synthetic. It is useful for stress testing but does not represent every aspect of a real modular gamemode or include-heavy project.
+## Воспроизводимый пример
 
-For meaningful performance comparisons, use the same machine, compiler flags, source files, include paths and output settings; run multiple repetitions and compare medians. Do not compare one cold run against one warm run.
-
-## Comparing APC builds for SA-MP
-
-In PowerShell 7, run the benchmark from the project directory with a baseline compiler:
+В комплект входит отдельный `samp-large-project/gamemodes/big_test.pwn`. В PowerShell 7 из корня APC выполните команду, подставив путь к старой версии.
 
 ```powershell
-./benchmarks/compare-apc.ps1 -Baseline 'C:\path\to\APC-3.11.2\bin\pawncc.exe' -OutputDirectory ./build/benchmark
+.\benchmarks\compare-apc.ps1 -Baseline 'D:\APC 3.11.4\bin\pawncc.exe' -OutputDirectory .\build\bench -Runs 3
 ```
 
-The script runs a warm-up pair and then five alternating pairs using `-O1 -d1 -C+`. It checks that both builds emit AMX 8/8 with an identical SHA-256 and saves the measured runs to CSV. Set `-Raw` to compare uncompressed output or use `-Source` and `-Include` to select another workload.
+Скрипт сравнивает AMX 8/8 при `-O1 -d1 -C+`. Для отключения сжатия добавьте `-Raw`. На этом примере получено 2,114 с и 1,592 с. [Результаты](big-test.csv) зависят от компьютера и текущей нагрузки.

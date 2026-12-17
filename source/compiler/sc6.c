@@ -207,7 +207,7 @@ static uint64_t *align64(uint64_t *v)
 
 static char *skipwhitespace(char *str)
 {
-  while (isspace(*str))
+  while (*str==' ' || (*str>='\t' && *str<='\r'))
     str++;
   return str;
 }
@@ -282,6 +282,28 @@ static unsigned char *encode_cell(ucell c,int *len)
   return ptr;
 }
 
+/* Batch small cell writes. Reset on every fresh assembly or compact retry. */
+static unsigned char cellbuf[32768];
+static size_t cellused;
+static void flush_cells(FILE *fp)
+{
+  if (cellused) {
+    writeerror |= !pc_writebin(fp,cellbuf,cellused);
+    cellused=0;
+  }
+}
+static void emit_cells(FILE *fp,const void *data,size_t len)
+{
+  if (len>sizeof(cellbuf)-cellused)
+    flush_cells(fp);
+  assert(len<=sizeof(cellbuf));
+  if (len==1)
+    cellbuf[cellused]=*(const unsigned char *)data;
+  else
+    memcpy(cellbuf+cellused,data,len);
+  cellused+=len;
+}
+
 static void write_encoded(FILE *fbin,ucell *c,int num)
 {
   int len;
@@ -292,15 +314,15 @@ static void write_encoded(FILE *fbin,ucell *c,int num)
     if (sc_compress) {
       bytes=encode_cell(*c,&len);
       assert(len>0);
-      writeerror |= !pc_writebin(fbin,bytes,len);
+      emit_cells(fbin,bytes,len);
       bytes_out+=len;
       bytes_in+=sizeof *c;
       assert(AMX_COMPACTMARGIN>2);
       if (bytes_out-bytes_in>=AMX_COMPACTMARGIN-2)
         longjmp(compact_err,1);
     } else {
-      assert((pc_lengthbin(fbin) % sizeof(cell)) == 0);
-      writeerror |= !pc_writebin(fbin,aligncell(c),sizeof *c);
+      assert(((pc_lengthbin(fbin)+cellused) % sizeof(cell)) == 0);
+      emit_cells(fbin,aligncell(c),sizeof *c);
     } /* if */
     c++;
   } /* while */
@@ -323,7 +345,7 @@ static void write_encoded_n(FILE *fbin,ucell c,int num)
     c=aligncell(c);
     bytes=(unsigned char *)&c;
     len=sizeof c;
-    assert((pc_lengthbin(fbin) % sizeof(cell)) == 0);
+    assert(((pc_lengthbin(fbin)+cellused) % sizeof(cell)) == 0);
   }
   if (num>1) {
     unsigned char block[4096];
@@ -338,11 +360,11 @@ static void write_encoded_n(FILE *fbin,ucell c,int num)
     }
     while (num>0) {
       int chunk=num<count ? num : count;
-      writeerror |= !pc_writebin(fbin,block,chunk*len);
+      emit_cells(fbin,block,chunk*len);
       num-=chunk;
     }
   } else if (num==1) {
-    writeerror |= !pc_writebin(fbin,bytes,len);
+    emit_cells(fbin,bytes,len);
   } /* if */
 }
 
@@ -773,7 +795,8 @@ static int findopcode(char *instr,int maxlen)
     unsigned char ch=(unsigned char)instr[len];
     if (ch=='\0')
       break;
-    ch=(unsigned char)tolower(ch);
+    if (ch>='A' && ch<='Z')
+      ch=(unsigned char)(ch+('a'-'A'));
     str[len]=(char)ch;
     h=h*33u+ch;
   } /* for */
@@ -819,7 +842,7 @@ static int read_asm_opcode(char *instr,char **params)
   char *end;
   int op;
   PC_PROFILE_BEGIN(asm_opcode);
-  for (end=instr; *end!='\0' && !isspace((unsigned char)*end); end++)
+  for (end=instr; (unsigned char)*end>' '; end++)
     /* nothing */;
   op=findopcode(instr,(int)(end-instr));
   *params=end;
@@ -1042,6 +1065,7 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
     } /* for */
   #endif
 
+  cellused=0;
   writeerror=FALSE;
   nametablesize=sizeof(int16_t);
   numpublics=0;
@@ -1353,6 +1377,7 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
       PC_PROFILE_END(asm_data,lines);
   } /* for */
   }
+  flush_cells(fout);
   if (bytes_out-bytes_in>0)
     error(105);         /* compression buffer overflow */
 
@@ -1408,7 +1433,9 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
 static int append_dbginfo(FILE *fout)
 {
   AMX_DBG_HDR dbghdr;
-  AMX_DBG_LINE dbgline;
+  size_t count,pad=0,k;
+  int firstsym=-1,stopper=-1;
+  const AMX_DBG_LINE *lines=(const AMX_DBG_LINE *)get_dbglines(&count);
   AMX_DBG_SYMBOL dbgsym;
   AMX_DBG_SYMDIM dbgidxtag[sDIMEN_MAX];
   int index,dim,dbgsymdim;
@@ -1440,7 +1467,7 @@ static int append_dbginfo(FILE *fout)
       if (codeidx!=previdx) {
         if (prevstr!=NULL) {
           assert(prevname!=NULL);
-          if (dbghdr.files==INT16_MAX)
+          if (dbghdr.files==UINT16_MAX)
             return FALSE;
           dbghdr.files++;
           debugsize+=sizeof(AMX_DBG_FILE)+strlen(prevname);
@@ -1453,30 +1480,44 @@ static int append_dbginfo(FILE *fout)
   } /* for */
   if (prevstr!=NULL) {
     assert(prevname!=NULL);
-    if (dbghdr.files==INT16_MAX)
+    if (dbghdr.files==UINT16_MAX)
       return FALSE;
     dbghdr.files++;
     debugsize+=sizeof(AMX_DBG_FILE)+strlen(prevname);
   } /* if */
 
-  /* line number table */
-  for (index=0; (str=get_dbgstring(index))!=NULL; index++) {
-    assert(str!=NULL);
-    assert(str[0]!='\0' && str[1]==':');
-    if (str[0]=='L') {
-      if (dbghdr.lines==INT16_MAX)
-        return FALSE;
-      dbghdr.lines++;
-      debugsize+=sizeof(AMX_DBG_LINE);
-    } /* if */
-  } /* for */
+  /* CrashDetect 4.21 infers full pages from increasing code addresses.
+   * Keep every mapping. A duplicate final mapping avoids a zero remainder
+   * or a page boundary between two statements at the same address. */
+  if (count>=65536u) {
+    for (pad=0; pad<65536u; pad++) {
+      size_t low=(count+pad)&65535u;
+      if (!low)
+        continue;
+      for (k=low; k<count; k+=65536u)
+        if ((cell)lines[k].address<=(cell)lines[k-1].address)
+          break;
+      if (k>=count)
+        break;
+    }
+    if (pad==65536u)
+      return FALSE;
+  }
+  dbghdr.lines=(uint16_t)(count+pad);
+  debugsize+=(uint64_t)(count+pad)*sizeof(*lines);
 
   /* symbol table */
   for (index=0; (str=get_dbgstring(index))!=NULL; index++) {
     assert(str!=NULL);
     assert(str[0]!='\0' && str[1]==':');
     if (str[0]=='S') {
-      if (dbghdr.symbols==INT16_MAX)
+      /* CrashDetect stops scanning when the first symbol address is
+       * no greater than the last instruction address. */
+      if (firstsym<0)
+        firstsym=index;
+      if (stopper<0 && count && (cell)hex2long(str+2,NULL)<=(cell)lines[count-1].address)
+        stopper=index;
+      if (dbghdr.symbols==UINT16_MAX)
         return FALSE;
       dbghdr.symbols++;
       name=skipwhitespace(strchr(str+2,':')+1);
@@ -1494,7 +1535,7 @@ static int append_dbginfo(FILE *fout)
   /* tag table */
   for (constptr=tagname_tab.first; constptr!=NULL; constptr=constptr->next) {
     assert(strlen(constptr->name)>0);
-    if (dbghdr.tags==INT16_MAX)
+    if (dbghdr.tags==UINT16_MAX)
       return FALSE;
     dbghdr.tags++;
     debugsize+=sizeof(AMX_DBG_TAG)+strlen(constptr->name);
@@ -1503,7 +1544,7 @@ static int append_dbginfo(FILE *fout)
   /* automaton table */
   for (constptr=sc_automaton_tab.first; constptr!=NULL; constptr=constptr->next) {
     assert(constptr->index==0 && strlen(constptr->name)==0 || strlen(constptr->name)>0);
-    if (dbghdr.automatons==INT16_MAX)
+    if (dbghdr.automatons==UINT16_MAX)
       return FALSE;
     dbghdr.automatons++;
     debugsize+=sizeof(AMX_DBG_MACHINE)+strlen(constptr->name);
@@ -1512,14 +1553,14 @@ static int append_dbginfo(FILE *fout)
   /* state table */
   for (constptr=sc_state_tab.first; constptr!=NULL; constptr=constptr->next) {
     assert(strlen(constptr->name)>0);
-    if (dbghdr.states==INT16_MAX)
+    if (dbghdr.states==UINT16_MAX)
       return FALSE;
     dbghdr.states++;
     debugsize+=sizeof(AMX_DBG_STATE)+strlen(constptr->name);
   } /* for */
 
 
-  if (debugsize>INT32_MAX)
+  if (stopper<0 || debugsize>INT32_MAX)
     return FALSE;
   dbghdr.size=(int32_t)debugsize;
 
@@ -1570,26 +1611,29 @@ static int append_dbginfo(FILE *fout)
     writeerror |= !pc_writebin(fout,prevname,strlen(prevname)+1);
   } /* if */
 
-  /* line number table */
-  for (index=0; (str=get_dbgstring(index))!=NULL; index++) {
-    assert(str!=NULL);
-    assert(str[0]!='\0' && str[1]==':');
-    if (str[0]=='L') {
-      dbgline.address=hex2long(str+2,&str);
-      dbgline.line=(int32_t)hex2long(str,NULL);
-      #if BYTE_ORDER==BIG_ENDIAN
-        aligncell(&dbgline.address);
-        align32(&dbgline.line);
-      #endif
-      writeerror |= !pc_writebin(fout,&dbgline,sizeof dbgline);
-    } /* if */
-  } /* for */
+  /* All line records are already in packed AMX layout. */
+  #if BYTE_ORDER==BIG_ENDIAN
+    for (k=0; k<count+pad; k++) {
+      AMX_DBG_LINE line=lines[k<count ? k : count-1];
+      aligncell(&line.address);
+      align32(&line.line);
+      writeerror |= !pc_writebin(fout,&line,sizeof line);
+    }
+  #else
+    writeerror |= !pc_writebin(fout,lines,count*sizeof(*lines));
+    for (k=0; k<pad; k++)
+      writeerror |= !pc_writebin(fout,lines+count-1,sizeof(*lines));
+  #endif
 
   /* symbol table */
   for (index=0; (str=get_dbgstring(index))!=NULL; index++) {
     assert(str!=NULL);
     assert(str[0]!='\0' && str[1]==':');
     if (str[0]=='S') {
+      if (index==firstsym)
+        str=get_dbgstring(stopper);
+      else if (index==stopper)
+        str=get_dbgstring(firstsym);
       dbgsym.address=hex2long(str+2,&str);
       dbgsym.tag=(int16_t)hex2long(str,&str);
       str=skipwhitespace(str);

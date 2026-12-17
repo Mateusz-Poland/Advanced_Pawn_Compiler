@@ -362,7 +362,7 @@ void pc_resetbin(void *handle,long offset)
   PC_PROFILE_END(write,0);
 }
 
-int pc_writebin(void *handle,void *buffer,int size)
+int pc_writebin(void *handle,const void *buffer,int size)
 {
   size_t written;
   PC_PROFILE_BEGIN(write);

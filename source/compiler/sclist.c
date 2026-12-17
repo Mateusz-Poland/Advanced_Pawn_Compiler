@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "sc.h"
+#include "../amx/amxdbg.h"
 
 #if defined FORTIFY
   #include <alloc/fortify.h>
@@ -487,16 +488,32 @@ SC_FUNC stringlist *insert_dbgfile(const char *filename)
   return NULL;
 }
 
-SC_FUNC stringlist *insert_dbgline(int linenr)
+static AMX_DBG_LINE *lines;
+static size_t line_count,line_capacity;
+
+SC_FUNC void insert_dbgline(int linenr)
 {
   if (sc_status==statWRITE && (sc_debug & sSYMBOLIC)!=0) {
-    char string[40];
-    if (linenr>0)
-      linenr--;         /* line numbers are zero-based in the debug information */
-    sprintf(string,"L:%" PRIxC " %x",code_idx,linenr);
-    return insert_string(&dbgstrings,string);
-  } /* if */
-  return NULL;
+    if (line_count==line_capacity) {
+      size_t cap=line_capacity ? line_capacity*2 : 256;
+      AMX_DBG_LINE *p;
+      if (cap<line_capacity || cap>(size_t)-1/sizeof(*p))
+        error(105);
+      p=(AMX_DBG_LINE *)realloc(lines,cap*sizeof(*p));
+      if (p==NULL)
+        error(103);
+      lines=p;
+      line_capacity=cap;
+    }
+    lines[line_count].address=code_idx;
+    lines[line_count++].line=linenr>0 ? linenr-1 : linenr;
+  }
+}
+
+SC_FUNC const void *get_dbglines(size_t *count)
+{
+  *count=line_count;
+  return lines;
 }
 
 SC_FUNC stringlist *insert_dbgsymbol(symbol *sym)
@@ -539,6 +556,9 @@ SC_FUNC char *get_dbgstring(int index)
 
 SC_FUNC void delete_dbgstringtable(void)
 {
+  free(lines);
+  lines=NULL;
+  line_count=line_capacity=0;
   delete_stringtable(&dbgstrings);
   assert(dbgstrings.strings==NULL);
 }

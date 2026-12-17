@@ -439,8 +439,10 @@ int main(int argc,char *argv[])
   OPCODE_PROC func;
   const char *filename;
   long nline,nprevline;
-  FILE *fpsrc;
-  int i,j;
+  FILE *fpsrc=NULL;
+  const char *prevfile=NULL;
+  long nextline=0;
+  int j;
   char line[sLINEMAX];
   int retval=1;
 
@@ -525,23 +527,28 @@ int main(int argc,char *argv[])
       /* print the location of this instruction */
       dbg_LookupFile(&amxdbg,(cell)(cip-code)*sizeof(cell),&filename);
       dbg_LookupLine(&amxdbg,(cell)(cip-code)*sizeof(cell),&nline);
-      if (filename!=NULL && nline!=nprevline) {
+      if (filename!=NULL && (filename!=prevfile || nline!=nprevline)) {
         fprintf(fplist,"%s:%ld\n",filename,nline+1);
-        /* print the source code for lines in (nprevline,line] */
-        fpsrc=fopen(filename,"r");
+        /* Keep the source stream positioned for successive statements. */
+        if (filename!=prevfile || nline<nprevline) {
+          if (fpsrc!=NULL)
+            fclose(fpsrc);
+          fpsrc=fopen(filename,"r");
+          nextline=0;
+          prevfile=filename;
+          nprevline=-1;
+        }
         if (fpsrc!=NULL) {
-          for (i=0; i<=nline; i++) {
-            if (fgets(line,sizeof(line),fpsrc)==NULL)
-              break;
+          while (nextline<=nline && fgets(line,sizeof(line),fpsrc)!=NULL) {
             for (j=0; line[j]<=' ' && line[j]!='\0'; j++)
               continue;
-            if (line[j]!='\0' && i>nprevline)
+            if (line[j]!='\0' && nextline>nprevline)
               fputs(line,fplist);
-          } /* for */
-          fclose(fpsrc);
-        } /* if */
+            nextline++;
+          }
+        }
         nprevline=nline;
-      } /* if */
+      }
     } /* if */
     if (*(ucell *)cip>=(ucell)(sizeof opcodelist/sizeof opcodelist[0])
         || (func=opcodelist[*cip].func)==NULL) {
@@ -576,12 +583,12 @@ int main(int argc,char *argv[])
     name[0]='\0';
   } /* if */
 
-  if (dbgloaded) {
-    dbg_FreeInfo(&amxdbg);
-  } /* if */
-
   retval=0;
 ret:
+  if (fpsrc!=NULL)
+    fclose(fpsrc);
+  if (dbgloaded)
+    dbg_FreeInfo(&amxdbg);
   free(code);
   if (fpamx!=NULL)
     fclose(fpamx);

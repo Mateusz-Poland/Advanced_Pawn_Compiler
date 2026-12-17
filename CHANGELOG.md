@@ -1,39 +1,47 @@
-# Changelog
+# История изменений APC
+
+## 3.11.5o
+
+### Скорость компиляции
+
+- На предварительных проходах компилятор отслеживает позиции в буфере, пропуская форматирование и копирование промежуточного ассемблера. Полный текст формируется при генерации кода.
+- Для простого числового аргумента перед запятой или закрывающей скобкой сокращён разбор выражения. Составные выражения проходят обычный разбор.
+- При разборе операторов повторно используется уже прочитанный токен. Разделители сразу завершают поиск.
+- Для перестановки до 16 аргументов используется локальный буфер. Сведения для `sizeof` и `tagof` собираются, когда от них зависят значения параметров по умолчанию.
+- Оптимизатор отбрасывает неподходящие шаблоны по началу второй инструкции. При отключённой оптимизации промежуточный код копируется блоками.
+- Ускорены формирование имён перегруженных операторов, разбор инструкций ассемблера и запись одиночных байтов AMX.
+
+На четырёх модах время компиляции сократилось на 22,4–47,5%. Во всех 16 парах запусков совпали SHA-256 полных AMX. [Условия и результаты замеров](benchmarks/README.md).
+
+### Сборка и совместимость
+
+- Для чисел с десятичной экспонентой на GCC и Clang исправлен расчёт степени десяти. Битовое представление чисел с плавающей точкой переносится через `memcpy`.
+- На macOS путь к исполняемому файлу определяется через `_NSGetExecutablePath`. BinReloc применяется в Linux. Обновлены зависимости и пути поиска библиотеки в CMake.
+- Версия берётся из `source/compiler/version.h`. В Windows исправлены сведения о версии и типе файлов EXE и DLL.
+- В `build.bat` добавлены справка, журнал, режимы тестирования и профилирования. Для проверки перед установкой в `bin` используйте `build.bat test`.
+- Добавлены тесты именованных аргументов, `sizeof`, `tagof` и вызова с 18 параметрами. CTest записывает AMX в каталог сборки. В проверке предупреждения 238 исправлен ожидаемый номер строки.
+- В комплект включены консольные сборки Linux x86-64 и macOS x86-64/arm64. На этих системах пока проверена только кросс-сборка.
 
 ## 3.11.4
 
-- Support passing a local variable by reference during its initializer while rejecting reads and assignments before initialization.
-- Fix include directives inside expressions used by regression fixtures.
-- Extend regression coverage for initializers and include handling.
+- Для больших модов сохранена полная таблица строк отладки. APC и CrashDetect 4.21 читают записи за границей 65 535. Предупреждение 240 осталось для неподдерживаемых переполнений.
+- Дизассемблер ищет файл и строку двоичным поиском и повторно использует открытый исходник при движении вперёд.
+- Исправлены деление и остаток для `cellmin`. Известный нулевой делитель выявляется при компиляции (097). Для `cellmin / -1` выдаётся ошибка переполнения (098), результат `cellmin % -1` равен нулю.
+- Недостижимые группы взаимно рекурсивных функций исключаются при обходе графа вызовов. Для достижимой рекурсии оценка стека по-прежнему может быть неизвестна.
+- Упорядоченные `case` записываются сразу, остальные сортируются один раз. Добавлены буферизация записи AMX, ускоренный повторный просмотр токена и геометрический рост пула литералов.
+- Добавлены проверки граничных размеров таблицы строк, константной арифметики и недостижимой рекурсии.
 
 ## 3.11.3
 
-- Added `const static` at file scope and `load.u.pri` / `load.u.alt` in inline assembly expressions.
-- Fixed passing computed array-cell values, such as `++items[i]`, to variadic functions.
-- Report explicit zero array sizes in strict mode. Compatibility mode retains the previous inference behavior.
-- Reduced the work and allocations needed to match and replace peephole patterns.
-- Added a benchmark that checks byte-for-byte AMX equivalence while measuring full SA-MP compilations.
+- Добавлены `const static` на уровне файла и инструкции `load.u.pri` и `load.u.alt` во встроенном ассемблере.
+- Исправлена передача вычисленного значения элемента массива в функцию с переменным числом аргументов.
+- В строгом режиме явный нулевой размер массива вызывает диагностику. В режиме совместимости сохранён вывод размера из инициализатора.
+- Уменьшено число выделений памяти при сопоставлении и замене инструкций. Появился тест скорости со сравнением AMX.
 
-## 3.11.0 — assembler and include performance
+## 3.11.0
 
-- Index assembly instructions in memory with a bounded four-byte record.
-- Reuse the index across segment emission and compact-encoding retry.
-- Cache successful and unsuccessful include resolutions within a compilation.
-- Profile assembler passes, opcode lookups and include probes.
-
-## 3.11.0 - performance release
-
-- Batch global symbol insertion with stable ordering at list traversal boundaries.
-- Index macro prefixes and large tag tables by name.
-- Track unused referrer slots and scan only the used range of referrer arrays.
-- Store switch cases in a compact sorted buffer and append increasing labels directly.
-- Extend regression coverage for out-of-order public symbols, macro redefinition and growth, tag lookup, and switch ranges.
-
-## 3.11.0 - previous development snapshot
-
-- Added performance-oriented indexing and caching in compiler hot paths.
-- Improved stack-analysis traversal and memoization for non-recursive call paths.
-- Reworked unused-reference processing to use a queue.
-- Added large-source benchmark fixtures and an 80,000-function test generator.
-- Corrected the encoded Pawn major/minor version value to 779 for 3.11.
+- Добавлены индекс инструкций ассемблера и кэш поиска подключаемых файлов на время компиляции.
+- Ускорены регистрация глобальных символов, поиск макросов и тегов, анализ стека и обработка неиспользуемых ссылок.
+- Добавлены тесты крупных исходников, таблиц `switch`, переопределения макросов и порядка публичных функций.
+- Исправлено числовое значение `__Pawn` для ветки 3.11 (779).
 
